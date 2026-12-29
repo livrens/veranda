@@ -139,6 +139,7 @@
         <button class="btn" data-open="phpmyadmin">phpMyAdmin</button>
         <button class="btn" id="btn-db-backup"><i class="ic" data-icon="backup"></i><span data-i18n="db.backup">Backup</span></button>
         <button class="btn" id="btn-mysql56"><i class="ic" data-icon="import"></i><span data-i18n="m56.open">Import MySQL 5.6 data</span></button>
+        <button class="btn" id="btn-sql-import"><i class="ic" data-icon="import"></i><span data-i18n="sqlImp.open">Import SQL</span></button>
       </header>
       <div class="card kv-card">
         <div class="kv"><span data-i18n="db.host">Host</span><code id="db-host"></code><button class="icon-btn small" data-copy="#db-host" title="Copy"><i class="ic" data-icon="copy"></i></button></div>
@@ -413,7 +414,7 @@
             <label><span data-i18n="settings.backupEvery">Backup every (h)</span><input type="number" name="backup.interval_hours" min="1"></label>
             <label><span data-i18n="settings.backupKeep">Keep</span><input type="number" name="backup.keep" min="1"></label>
             <label class="check"><input type="checkbox" name="backup.enabled"><span data-i18n="settings.backup">Auto backup</span></label>
-            <label class="check"><input type="checkbox" name="update.check_on_start"><span data-i18n="settings.checkOnStart">Check updates on start</span></label>
+            <label class="check"><input type="checkbox" name="update.check_on_start"><span data-i18n="settings.checkOnStart">Check for updates automatically (on start and hourly)</span></label>
             <label class="check"><input type="checkbox" name="update.auto_install"><span data-i18n="settings.autoInstall">Install updates automatically</span></label>
           </div>
         </section>
@@ -551,6 +552,27 @@
     <div class="actions-row">
       <button type="button" class="btn" id="btn-migrate-cancel" data-i18n="btn.close">Close</button>
       <button type="submit" class="btn primary" id="btn-migrate-run" data-i18n="btn.migrateNow">Migrate now</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-sql-import">
+  <form method="dialog" id="form-sql-import">
+    <h2 data-i18n="sqlImp.title">Import SQL file</h2>
+    <p class="sub" data-i18n="sqlImp.hint">A .sql, .sql.gz or .zip (one .sql inside) is streamed into the running database server.</p>
+    <label><span data-i18n="sqlImp.file">File</span><input name="path" required spellcheck="false"><button type="button" class="btn small" id="btn-sql-import-browse" data-i18n="btn.browse">Browse</button></label>
+    <label><span data-i18n="sqlImp.target">Target database</span><select name="database" id="sql-import-db"></select></label>
+    <label id="sql-import-new-wrap" class="hidden"><span data-i18n="sqlImp.newName">New database name</span><input name="newdb" pattern="[A-Za-z0-9_\-]{1,64}" placeholder="database_name"></label>
+    <label class="check"><input type="checkbox" name="relaxed"><span data-i18n="sqlImp.relaxed">Relaxed mode (old dumps / zero dates)</span></label>
+    <div class="migrate-prog hidden" id="sql-import-progress">
+      <div class="progress"><svg class="spin" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10h-2.5A7.5 7.5 0 1 1 12 4.5z"/></svg><div class="bar"><div class="fill"></div></div><b class="pct">0%</b></div>
+      <div class="sub mono"><span class="txt"></span></div>
+    </div>
+    <div id="sql-import-report" class="report hidden"></div>
+    <div class="actions-row">
+      <button type="button" class="btn" id="btn-sql-import-close" data-i18n="btn.close">Close</button>
+      <button type="button" class="btn danger hidden" id="btn-sql-import-stop" data-i18n="sqlImp.stop">Stop import</button>
+      <button type="submit" class="btn primary" id="btn-sql-import-run" data-i18n="sqlImp.run">Import</button>
     </div>
   </form>
 </dialog>

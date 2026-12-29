@@ -80,15 +80,21 @@ finished while nobody was looking can still be checked on the Logs page. Databas
 name in the running engine are replaced. If the root password was changed after the switch, the
 old engine still has the previous one; type it in the password field.
 
-### MySQL 5.6 (end of life, Linux x86_64)
+### MySQL 5.6 (end of life, Linux and Windows x86_64)
 MySQL 5.6 receives no security fixes since 2021; the version list marks it **unsupported** and
 shows a warning. Use it only for legacy projects. It keeps its data in its own folder,
 `data/mysql-5.6`, and never opens `data/mysql` (Veranda refuses to start it on a folder written
 by MySQL 8.0 or newer). The download is checked against the MD5 published next to the archive.
-The data folder is created with `mysql_install_db`, the root password is set with
+The data folder is created with `mysql_install_db` on Linux and copied from the package's own
+`data` folder on Windows (never over existing files), the root password is set with
 `SET PASSWORD … = PASSWORD(…)`, and the server listens on `127.0.0.1` only.
 
-It needs system libraries: `sudo apt install libaio1 libnuma1 perl` (on Ubuntu 24.04 and newer
+**Windows:** this version has not been tried on a real Windows computer yet. It needs a Microsoft
+Visual C++ runtime (x64); which version is not confirmed. If a runtime file is missing, Veranda
+names it and does not start the server; install the runtime yourself. **Import MySQL 5.6 data** is
+not available on Windows: export the databases to `.sql` files and import those.
+
+**Linux:** it needs system libraries: `sudo apt install libaio1 libnuma1 perl` (on Ubuntu 24.04 and newer
 the first package is `libaio1t64`; Veranda links `libaio.so.1` inside the package itself). Its
 `mysql` client also needs `libncurses.so.5`, which Ubuntu 24.04 and newer no longer ship. On
 such systems Veranda does not start MySQL 5.6; move its databases to MariaDB with **Import MySQL

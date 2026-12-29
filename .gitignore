@@ -12,6 +12,18 @@ Thumbs.db
 *.pfx
 *.p12
 secrets/
+data/
+uploads/
+*.sqlite
+*.sqlite3
+*.db
+*.sql
+*.sql.gz
+*.pem
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
 
 # codegraph index (local)
 .codegraph/

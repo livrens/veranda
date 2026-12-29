@@ -1,0 +1,63 @@
+name: MySQL 5.6 on Windows
+
+# Downloads 452 MB, so it only runs by hand or when the code it covers changes. packages.toml is
+# left out because every version bump touches it; run this by hand after editing the 5.6 entry.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/mysql56-windows.yml
+      - crates/veranda-core/src/db.rs
+      - crates/veranda-core/src/services/db.rs
+      - crates/veranda-core/src/mysql56_windows.rs
+      - crates/veranda-core/src/mysql56_live_test.rs
+      - crates/veranda-core/src/templates/my.cnf.tpl
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mysql56-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  server:
+    name: real server (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p veranda-core --lib --no-run
+      # This machine may already have the Visual C++ runtime MySQL needs; a user's may not.
+      - name: Install, start, use and stop MySQL 5.6.51
+        shell: bash
+        timeout-minutes: 30
+        env:
+          VERANDA_TEST_DIR: ${{ runner.temp }}
+        run: |
+          cargo test -p veranda-core --lib real_mysql56_on_windows -- --ignored --nocapture 2>&1 | tee "$(cygpath -u "$VERANDA_TEST_DIR")/mysql56-test.txt"
+          # a renamed test would match nothing and still succeed
+          grep -q " 1 passed; 0 failed" "$(cygpath -u "$VERANDA_TEST_DIR")/mysql56-test.txt"
+      # The test prints its logs and removes its folder itself; this covers a test that was killed.
+      - name: Stop a leftover server and show its logs
+        if: failure() || cancelled()
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          shopt -s nullglob
+          for root in "$(cygpath -u "$RUNNER_TEMP")"/veranda-mysql56-*/root; do
+            if [ -f "$root/run/db.pid" ]; then
+              taskkill //F //PID "$(cat "$root/run/db.pid")" || true
+            fi
+            for name in db.log mysql.log; do
+              echo "--- last lines of $name"
+              tail -n 60 "$root/logs/$name" || true
+            done
+          done

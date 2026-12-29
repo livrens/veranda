@@ -84,11 +84,17 @@ function toast(msg, cls = "") {
   setTimeout(close, cls === "bad" ? 6000 : 2800);
   logActivity(msg, cls === "bad" ? "bad" : cls === "ok" ? "ok" : "");
 }
-const fail = (e) => {
-  let m = typeof e === "string" ? e : e?.message || String(e);
-  if (m.includes("libncurses.so.5")) m = t("m56.noNcurses"); // see ensure_mysql56_deps
-  toast(m, "bad"); console.error(e);
+// Translated text for known MySQL 5.6 errors of the core (services/db.rs, mysql56_*.rs).
+const errText = (e) => {
+  const m = typeof e === "string" ? e : e?.message || String(e);
+  if (m.includes("libncurses.so.5")) return t("m56.noNcurses");
+  const vc = m.match(/the runtime file (\S+) is missing\. It should come with (.+?) \(x64\)/);
+  if (vc) return t("m56.noVc", { dll: vc[1], product: vc[2] });
+  if (m.includes("a Visual C++ runtime may be missing")) return t("m56.vcMaybe");
+  if (m.includes("data folder is not available on Windows")) return t("m56.noWindows");
+  return m;
 };
+const fail = (e) => { toast(errText(e), "bad"); console.error(e); };
 window.addEventListener("error", (ev) => toast(`UI error: ${ev.message} (${(ev.filename || "").split("/").pop()}:${ev.lineno})`, "bad"));
 window.addEventListener("unhandledrejection", (ev) => toast(`UI error: ${ev.reason?.message || ev.reason}`, "bad"));
 function askConfirm(text, okLabel) {
@@ -1330,7 +1336,7 @@ async function m56Inspect() {
     const r = await invoke("mysql56_inspect", { dir });
     el.textContent = t(r.enough ? "m56.size" : "m56.noSpace", { size: fmtBytes(r.bytes), needed: fmtBytes(r.needed), free: r.free == null ? "?" : fmtBytes(r.free) });
     return r;
-  } catch (e) { el.textContent = typeof e === "string" ? e : String(e); return null; }
+  } catch (e) { el.textContent = errText(e); return null; }
 }
 $("#btn-m56-inspect").onclick = m56Inspect;
 $("#btn-m56-browse").onclick = async () => {
@@ -1408,6 +1414,79 @@ async function dropDb(name, btn) {
   dbDropBusy = false; await loadDbList();
 }
 document.addEventListener("veranda:tab", (ev) => { if (ev.detail === "database") loadDbList(); });
+
+/* SQL import: the file path goes to the backend, which streams the file; nothing passes through IPC */
+let sqlImpBusy = false;
+async function openSqlImport() {
+  const dlg = $("#dlg-sql-import"), f = $("#form-sql-import");
+  if (!sqlImpBusy) {
+    f.reset();
+    $("#sql-import-report").classList.add("hidden");
+    $("#sql-import-progress").classList.add("hidden");
+    $("#sql-import-new-wrap").classList.add("hidden");
+    let l = [];
+    try { l = await invoke("db_list"); } catch (e) { fail(e); return; }
+    const opts = l.filter((d) => !SYSTEM_DBS.includes(d.toLowerCase()));
+    $("#sql-import-db").innerHTML = `<option value="">${esc(t("sqlImp.fromFile"))}</option>`
+      + opts.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("")
+      + `<option value="__new__">${esc(t("sqlImp.createNew"))}</option>`;
+  }
+  dlg.showModal();
+}
+$("#btn-sql-import").onclick = openSqlImport;
+$("#sql-import-db").onchange = (ev) => {
+  const isNew = ev.target.value === "__new__";
+  $("#sql-import-new-wrap").classList.toggle("hidden", !isNew);
+  $("#form-sql-import").elements.newdb.required = isNew;
+};
+$("#btn-sql-import-browse").onclick = async () => {
+  try {
+    const p = await window.__TAURI__.dialog.open({ multiple: false, title: t("sqlImp.title"), filters: [{ name: "SQL", extensions: ["sql", "gz", "zip"] }] });
+    if (p) $("#form-sql-import").elements.path.value = typeof p === "string" ? p : p.path;
+  } catch (e) { toast(t("migrate.noPicker"), "info"); }
+};
+$("#btn-sql-import-close").onclick = () => $("#dlg-sql-import").close();
+$("#btn-sql-import-stop").onclick = async () => { try { await invoke("db_import_cancel"); } catch (e) { fail(e); } };
+listen("sql-import-progress", (ev) => {
+  const { stage, done, total } = ev.payload, box = $("#sql-import-progress");
+  const pct = total ? Math.min(100, Math.floor(done * 100 / total)) : 0;
+  $(".fill", box).style.width = pct + "%";
+  $(".pct", box).textContent = pct + "%";
+  const label = stage === "check" ? t("sqlImp.checking") : t("sqlImp.importing");
+  $(".txt", box).textContent = `${label} ${fmtMB(done)} / ${fmtMB(total)}`;
+});
+$("#form-sql-import").onsubmit = async (ev) => {
+  ev.preventDefault();
+  if (sqlImpBusy) return;
+  const f = ev.target, path = f.elements.path.value.trim();
+  const low = path.toLowerCase();
+  if (!/\.(sql|sql\.gz|zip)$/.test(low)) { toast(t("sqlImp.badType"), "bad"); return; }
+  let database = f.elements.database.value;
+  const rep = $("#sql-import-report"), box = $("#sql-import-progress");
+  const run = $("#btn-sql-import-run"), stop = $("#btn-sql-import-stop");
+  sqlImpBusy = true; run.disabled = true; rep.classList.add("hidden");
+  try {
+    if (database === "__new__") {
+      database = f.elements.newdb.value.trim();
+      await invoke("db_create", { name: database });
+      await loadDbList();
+    }
+    $(".fill", box).style.width = "0%"; $(".pct", box).textContent = "0%"; $(".txt", box).textContent = "";
+    box.classList.remove("hidden"); stop.classList.remove("hidden");
+    await invoke("db_import_sql", { path, database: database || null, relaxed: f.elements.relaxed.checked });
+    rep.innerHTML = `<div class="rep ok"><b>${esc(t("sqlImp.done"))}</b></div>`;
+    toast(t("sqlImp.done"), "ok");
+  } catch (e) {
+    const msg = typeof e === "string" ? e : String(e);
+    const shown = /inside the zip is damaged/.test(msg) ? t("sqlImp.zipDamaged")
+      : /reading the file failed during the import/.test(msg) ? t("sqlImp.readFailed") : msg;
+    rep.innerHTML = `<div class="rep bad"><b>${esc(shown)}</b></div>`;
+    if (/1067|Invalid default value|Incorrect datetime/i.test(String(e)) && !f.elements.relaxed.checked) rep.innerHTML += `<div class="rep">${esc(t("sqlImp.tryRelaxed"))}</div>`;
+  }
+  rep.classList.remove("hidden"); box.classList.add("hidden"); stop.classList.add("hidden");
+  run.disabled = false; sqlImpBusy = false;
+  loadDbList();
+};
 $("#form-site").onsubmit = async (ev) => {
   ev.preventDefault(); const f = ev.target;
   try { await invoke("add_site", { hostname: f.elements.hostname.value.trim(), path: f.elements.path.value.trim(), public: f.elements.public.value.trim() }); f.reset(); await syncSites(); } catch (e) { fail(e); }

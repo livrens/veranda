@@ -1255,6 +1255,48 @@ async fn mysql56_import(
     .map_err(err)
 }
 
+#[derive(Clone, Serialize)]
+struct SqlImportProgress {
+    stage: String,
+    done: u64,
+    total: u64,
+}
+
+/// Stream a `.sql`/`.sql.gz`/`.zip` dump into the server; progress arrives as `sql-import-progress`.
+#[tauri::command]
+async fn db_import_sql(
+    handle: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    database: Option<String>,
+    relaxed: bool,
+) -> CmdResult<()> {
+    let app = open_app(&state)?;
+    let db = db_ctx(&app)?;
+    let opts = veranda_core::db::SqlImportOptions {
+        database: database.filter(|d| !d.trim().is_empty()),
+        relaxed,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let progress = |stage: &str, done: u64, total: u64| {
+            let stage = stage.to_string();
+            let _ = handle.emit(
+                "sql-import-progress",
+                SqlImportProgress { stage, done, total },
+            );
+        };
+        veranda_core::db::import_sql(&db, std::path::Path::new(&path), &opts, &progress)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+#[tauri::command]
+fn db_import_cancel() {
+    veranda_core::db::request_import_cancel();
+}
+
 #[tauri::command]
 fn mysql56_cancel() {
     veranda_core::mysql56_import::request_cancel();
@@ -2436,6 +2478,8 @@ pub fn run() {
             pma_regenerate_secret,
             mysql56_inspect,
             mysql56_import,
+            db_import_sql,
+            db_import_cancel,
             mysql56_cancel,
             free_space,
             ssl_trust,

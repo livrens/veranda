@@ -313,6 +313,34 @@ mod tests {
     }
 
     #[test]
+    fn mysql56_is_offered_but_never_the_default() {
+        let m = Manifest::builtin().unwrap();
+        for (os, file) in [
+            (Os::Linux, "mysql-5.6.51-linux-glibc2.12-x86_64.tar.gz"),
+            (Os::Windows, "mysql-5.6.51-winx64.zip"),
+        ] {
+            let p = Platform {
+                os,
+                arch: Arch::X86_64,
+            };
+            let all = m.versions(Kind::MySql, p);
+            let old: Vec<_> = all.iter().filter(|k| k.version == "5.6.51").collect();
+            assert_eq!(old.len(), 1, "{p}");
+            let part = &old[0].parts[0];
+            assert!(part.url.ends_with(&format!("/{file}")));
+            assert_eq!(part.strip, 1);
+            match &part.checksum {
+                Checksum::Remote { url, name } => {
+                    assert_eq!(url, &format!("{}.md5", part.url));
+                    assert_eq!(name, file);
+                }
+                _ => panic!("{p}: checksum must come from the .md5 file"),
+            }
+            assert_ne!(m.latest(Kind::MySql, p).unwrap().version, "5.6.51");
+        }
+    }
+
+    #[test]
     fn versions_parse() {
         assert!(parse_version("8.5.12-1") > parse_version("8.5.12"));
         assert!(parse_version("2.4.69-261002") > parse_version("2.4.66-260223"));

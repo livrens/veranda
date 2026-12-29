@@ -151,7 +151,19 @@ fn free_bytes(_p: &Path) -> Option<u64> {
     None
 }
 
+/// The temporary server is reached through a Unix socket only. The UI matches this text.
+fn ensure_supported(windows: bool) -> Result<()> {
+    if windows {
+        bail!(
+            "importing a MySQL 5.6 data folder is not available on Windows. Export the databases \
+             to .sql files on the old server and import those instead"
+        );
+    }
+    Ok(())
+}
+
 fn inspect_real(app: &Veranda, dir: &Path) -> Result<(PathBuf, Inspect)> {
+    ensure_supported(app.platform().is_windows())?;
     let real = check_source(app, dir)?;
     let bytes = crate::slim::dir_size(&real);
     let needed = bytes.saturating_mul(2).saturating_add(256 << 20);
@@ -794,6 +806,13 @@ mod tests {
         assert!(check_source(&app, p).is_ok());
         std::fs::write(p.join("mysql.ibd"), "x").unwrap();
         assert!(check_source(&app, p).is_err());
+    }
+
+    #[test]
+    fn refused_on_windows_only() {
+        assert!(ensure_supported(false).is_ok());
+        let err = ensure_supported(true).unwrap_err().to_string();
+        assert!(err.contains("not available on Windows"));
     }
 
     #[test]

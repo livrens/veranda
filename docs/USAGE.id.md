@@ -75,16 +75,22 @@ mematikannya lagi. Folder data lama tidak diubah, jadi Anda bisa kembali kapan s
 bernama sama di mesin yang berjalan akan diganti. Bila kata sandi root diubah setelah berpindah,
 mesin lama masih memakai kata sandi sebelumnya; ketik di kolom kata sandi.
 
-### MySQL 5.6 (tidak didukung lagi, Linux x86_64)
+### MySQL 5.6 (tidak didukung lagi, Linux dan Windows x86_64)
 MySQL 5.6 tidak mendapat perbaikan keamanan sejak 2021; daftar versi menandainya **tidak
 didukung lagi** dan menampilkan peringatan. Pakai hanya untuk proyek lama. Datanya disimpan di
 folder tersendiri, `data/mysql-5.6`, dan tidak pernah membuka `data/mysql` (Veranda menolak
 menjalankannya pada folder yang ditulis MySQL 8.0 atau yang lebih baru). Unduhan diperiksa
-dengan MD5 resmi yang terbit di samping arsipnya. Folder data dibuat dengan `mysql_install_db`,
-kata sandi root diatur dengan `SET PASSWORD … = PASSWORD(…)`, dan server hanya mendengarkan
+dengan MD5 resmi yang terbit di samping arsipnya. Folder data dibuat dengan `mysql_install_db`
+di Linux dan disalin dari folder `data` bawaan paket di Windows (tidak pernah menimpa berkas yang
+ada), kata sandi root diatur dengan `SET PASSWORD … = PASSWORD(…)`, dan server hanya mendengarkan
 `127.0.0.1`.
 
-Pustaka sistem yang dibutuhkan: `sudo apt install libaio1 libnuma1 perl` (di Ubuntu 24.04 dan
+**Windows:** versi ini belum pernah dicoba di komputer Windows sungguhan. Dibutuhkan runtime
+Microsoft Visual C++ (x64); versinya belum dipastikan. Bila ada berkas runtime yang tidak ada,
+Veranda menyebutkan namanya dan tidak menjalankan server; pasang runtime itu sendiri. **Impor data
+MySQL 5.6** tidak tersedia di Windows: ekspor database ke berkas `.sql`, lalu impor berkas itu.
+
+**Linux:** pustaka sistem yang dibutuhkan: `sudo apt install libaio1 libnuma1 perl` (di Ubuntu 24.04 dan
 yang lebih baru paket pertama bernama `libaio1t64`; Veranda menautkan `libaio.so.1` di dalam
 paketnya sendiri). Klien `mysql`-nya juga membutuhkan `libncurses.so.5`, yang sudah tidak ada di
 Ubuntu 24.04 dan yang lebih baru. Di sistem seperti itu Veranda tidak menjalankan MySQL 5.6;

@@ -252,6 +252,10 @@ pub fn start(ctx: &Ctx) -> Result<()> {
     if !server.is_file() {
         bail!("database server binary not found: {}", server.display());
     }
+    let windows56 = db.is_mysql56() && ctx.app.platform().is_windows();
+    if windows56 {
+        crate::mysql56_windows::ensure_vc_runtime(&server)?;
+    }
     let mut cmd = process::command(&server, &ctx.path_entries());
     db.apply_lib_path(&mut cmd);
     cmd.arg(format!(
@@ -264,8 +268,13 @@ pub fn start(ctx: &Ctx) -> Result<()> {
     }
     process::spawn_detached(layout, PID, cmd)?;
     if !process::wait_for_port(db.port, std::time::Duration::from_secs(60)) {
+        let hint = if windows56 {
+            format!(". {}", crate::mysql56_windows::VC_MAYBE)
+        } else {
+            String::new()
+        };
         bail!(
-            "database did not start listening on port {}. See logs/db.log and logs/{}.log",
+            "database did not start listening on port {}. See logs/db.log and logs/{}.log{hint}",
             db.port,
             db.engine.id()
         );
@@ -373,4 +382,44 @@ pub fn stop(ctx: &Ctx) -> Result<()> {
         }
     }
     process::stop_named(layout, PID, std::time::Duration::from_secs(12))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conf(windows: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let db = DbCtx {
+            engine: DbEngine::MySql,
+            port: 3306,
+            pkg: crate::packages::Installed {
+                kind: Kind::MySql,
+                version: "5.6.51".into(),
+                path: dir.path().join("pkg"),
+                source: "test".into(),
+                installed_at: String::new(),
+                digests: Vec::new(),
+            },
+            data_dir: dir.path().join("data"),
+            layout: layout.clone(),
+        };
+        let path = dir.path().join("my.cnf");
+        let socket = dir.path().join("mysql.sock");
+        write_conf(&layout, &db, windows, &path, &socket, "mysql").unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn mysql56_conf_is_loopback_only_and_has_no_newer_options() {
+        for windows in [false, true] {
+            let text = conf(windows);
+            assert!(text.contains("\nbind-address = 127.0.0.1\n"));
+            for newer in ["mysqlx", "innodb_redo_log_capacity", "innodb_flush_method"] {
+                assert!(!text.contains(newer), "{newer}");
+            }
+            assert_eq!(text.contains("\nsocket = "), !windows);
+        }
+    }
 }

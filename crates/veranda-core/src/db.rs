@@ -193,20 +193,8 @@ pub fn initialize(db: &DbCtx) -> Result<()> {
             cmd.current_dir(&db.pkg.path);
             process::run_capture(cmd).context("mariadb-install-db")?;
         }
-        // 5.6 has no --initialize; its Perl script creates root with an empty password.
         DbEngine::MySql if db.is_mysql56() => {
-            let tool = db.pkg.path.join("scripts").join("mysql_install_db");
-            if !tool.is_file() {
-                bail!("scripts/mysql_install_db not found in the MySQL 5.6 package");
-            }
-            let mut cmd = db.cmd(&tool);
-            cmd.arg("--no-defaults")
-                .arg(format!("--basedir={}", db.pkg.path.display()))
-                .arg(format!("--datadir={}", db.data_dir.display()))
-                .arg("--keep-my-cnf")
-                .arg("--skip-name-resolve")
-                .current_dir(&db.pkg.path);
-            process::run_capture(cmd).context("mysql_install_db")?;
+            initialize_mysql56(db, crate::Platform::current().is_windows())?;
         }
         DbEngine::MySql => {
             let mut cmd = db.cmd(db.server_binary());
@@ -221,6 +209,27 @@ pub fn initialize(db: &DbCtx) -> Result<()> {
             process::run_capture(cmd).context("mysqld --initialize-insecure")?;
         }
     }
+    Ok(())
+}
+
+/// 5.6 has no --initialize. Both ways leave root with an empty password: the Perl script, and on
+/// Windows the ready-made data folder of the package.
+fn initialize_mysql56(db: &DbCtx, windows: bool) -> Result<()> {
+    if windows {
+        return crate::mysql56_windows::copy_packaged_data(&db.pkg.path, &db.data_dir);
+    }
+    let tool = db.pkg.path.join("scripts").join("mysql_install_db");
+    if !tool.is_file() {
+        bail!("scripts/mysql_install_db not found in the MySQL 5.6 package");
+    }
+    let mut cmd = db.cmd(&tool);
+    cmd.arg("--no-defaults")
+        .arg(format!("--basedir={}", db.pkg.path.display()))
+        .arg(format!("--datadir={}", db.data_dir.display()))
+        .arg("--keep-my-cnf")
+        .arg("--skip-name-resolve")
+        .current_dir(&db.pkg.path);
+    process::run_capture(cmd).context("mysql_install_db")?;
     Ok(())
 }
 
@@ -243,7 +252,7 @@ pub fn set_root_password(db: &DbCtx, current: Option<&str>, new: &str) -> Result
         DbEngine::MariaDb => format!(
             "ALTER USER 'root'@'localhost' IDENTIFIED BY '{q}';\nCREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '{q}';\nGRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;\nALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '{q}';\nFLUSH PRIVILEGES;"
         ),
-        // 5.6 has no ALTER USER ... IDENTIFIED BY. mysql_install_db also leaves anonymous users,
+        // 5.6 has no ALTER USER ... IDENTIFIED BY. A new data folder also has anonymous users,
         // root on ::1 and on the host name, and an open `test` database; those are removed.
         DbEngine::MySql if db.is_mysql56() => format!(
             "GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;\nSET PASSWORD FOR 'root'@'localhost' = PASSWORD('{q}');\nSET PASSWORD FOR 'root'@'127.0.0.1' = PASSWORD('{q}');\nDELETE FROM mysql.user WHERE User = '' OR (User = 'root' AND Host NOT IN ('localhost', '127.0.0.1'));\nDELETE FROM mysql.db WHERE Db = 'test' OR Db = 'test\\\\_%';\nDROP DATABASE IF EXISTS test;\nFLUSH PRIVILEGES;"
@@ -255,6 +264,11 @@ pub fn set_root_password(db: &DbCtx, current: Option<&str>, new: &str) -> Result
     let attempt = db.sql(&sql, current);
     let result = match attempt {
         Ok(_) => Ok(()),
+        // An earlier attempt may have set the password and stopped before the clean-up: run all
+        // of it again with the stored password.
+        Err(_) if current.is_none() && db.is_mysql56() => db
+            .sql(&sql, root_password(&db.layout)?.as_deref())
+            .map(|_| ()),
         // Windows mariadb-install-db already set the password from the file.
         Err(_) if current.is_none() => db
             .sql("SELECT 1", root_password(&db.layout)?.as_deref())
@@ -435,6 +449,288 @@ pub fn import_file(db: &DbCtx, file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Stable text; the UI matches it to show a translated message.
+const ZIP_DAMAGED: &str = "the .sql file inside the zip is damaged (read, CRC or size error); nothing was imported from it";
+const READ_FAILED: &str = "reading the file failed during the import; the database client was stopped and part of the data may already be loaded";
+
+static SQL_IMPORT_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static SQL_IMPORT_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop the running [`import_sql`]: the client process is killed.
+pub fn request_import_cancel() {
+    SQL_IMPORT_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct SqlImportOptions {
+    /// Default database for statements without `USE`.
+    pub database: Option<String>,
+    /// Empty `sql_mode` for this session only: old dumps with zero dates load.
+    #[serde(default)]
+    pub relaxed: bool,
+}
+
+/// Counts bytes passing through a reader; progress is read by the feeding loop.
+struct Counting<R> {
+    inner: R,
+    n: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n
+            .fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(k)
+    }
+}
+
+/// Keep only the client's `ERROR ...` lines, shortened; never the rest of stderr.
+fn client_errors(stderr: &str) -> String {
+    let lines: Vec<String> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("ERROR"))
+        .take(3)
+        .map(|l| {
+            if l.chars().count() > 240 {
+                format!("{}…", l.chars().take(240).collect::<String>())
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        "the database client stopped with an error".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Load a `.sql`, `.sql.gz` or `.zip` (one `.sql` inside) into the running server as root.
+/// The file is streamed; `progress(stage, done, total)` is called about every 4 MB, with
+/// stage `"check"` while a `.zip` entry is verified and `"import"` while the client loads it.
+pub fn import_sql(
+    db: &DbCtx,
+    file: &std::path::Path,
+    opts: &SqlImportOptions,
+    progress: &dyn Fn(&str, u64, u64),
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    if SQL_IMPORT_RUNNING.swap(true, Ordering::SeqCst) {
+        bail!("an SQL import is already running");
+    }
+    SQL_IMPORT_CANCEL.store(false, Ordering::SeqCst);
+    let r = import_sql_inner(db, file, opts, progress);
+    SQL_IMPORT_RUNNING.store(false, Ordering::SeqCst);
+    r
+}
+
+fn import_sql_inner(
+    db: &DbCtx,
+    file: &std::path::Path,
+    opts: &SqlImportOptions,
+    progress: &dyn Fn(&str, u64, u64),
+) -> Result<()> {
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if let Some(d) = &opts.database
+        && !is_valid_db_name(d)
+    {
+        bail!("invalid database name");
+    }
+    let meta = std::fs::metadata(file).context("opening the SQL file")?;
+    if !meta.is_file() {
+        bail!("not a file");
+    }
+    let input = std::fs::File::open(file).context("opening the SQL file")?;
+    let counter = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (reader, total): (Box<dyn Read + Send>, u64) = if name.ends_with(".sql") {
+        let r = Counting {
+            inner: std::io::BufReader::new(input),
+            n: counter.clone(),
+        };
+        (Box::new(r), meta.len())
+    } else if name.ends_with(".sql.gz") {
+        let r = Counting {
+            inner: std::io::BufReader::new(input),
+            n: counter.clone(),
+        };
+        (Box::new(flate2::read::GzDecoder::new(r)), meta.len())
+    } else if name.ends_with(".zip") {
+        let mut zip =
+            zip::ZipArchive::new(std::io::BufReader::new(input)).context("reading the zip")?;
+        let sql: Vec<usize> = (0..zip.len())
+            .filter(|&i| {
+                zip.by_index_raw(i).is_ok_and(|e| {
+                    e.is_file() && e.name().is_ok_and(|n| n.to_lowercase().ends_with(".sql"))
+                })
+            })
+            .collect();
+        if sql.len() != 1 {
+            bail!("the zip must contain exactly one .sql file; extract it first");
+        }
+        let total = zip.by_index_raw(sql[0])?.size();
+        let idx = sql[0];
+        // Read the whole entry first (the zip reader checks size and CRC at the end), so a
+        // damaged archive never reaches the client half-loaded.
+        {
+            progress("check", 0, total);
+            let e = zip
+                .by_index(idx)
+                .map_err(|_| anyhow::anyhow!(ZIP_DAMAGED))?;
+            let n = Arc::new(AtomicU64::new(0));
+            let mut r = Counting {
+                inner: e,
+                n: n.clone(),
+            };
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut last = 0u64;
+            loop {
+                if SQL_IMPORT_CANCEL.load(Ordering::SeqCst) {
+                    bail!("import cancelled");
+                }
+                match r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => bail!(ZIP_DAMAGED),
+                }
+                let done = n.load(Ordering::Relaxed);
+                if done >= last + 4 * 1024 * 1024 {
+                    progress("check", done, total);
+                    last = done;
+                }
+            }
+            if n.load(Ordering::Relaxed) != total {
+                bail!(ZIP_DAMAGED);
+            }
+        }
+        // The entry reader borrows the archive; a pipe thread owns both instead.
+        let (pr, pw) = std::io::pipe().context("pipe")?;
+        let n = counter.clone();
+        let (failed, stop) = (failed.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut pw = pw;
+            let ok = match zip.by_index(idx) {
+                Ok(e) => {
+                    let mut r = Counting { inner: e, n };
+                    match std::io::copy(&mut r, &mut pw) {
+                        Ok(k) => k == total,
+                        // The client went away; its own status reports why.
+                        Err(e) => e.kind() == std::io::ErrorKind::BrokenPipe,
+                    }
+                }
+                Err(_) => false,
+            };
+            if !ok {
+                failed.store(true, Ordering::SeqCst);
+                // Keep the pipe open so the client never sees a clean end of input.
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        });
+        (Box::new(pr), total)
+    } else {
+        bail!("choose a .sql, .sql.gz or .zip file");
+    };
+
+    let pw = root_password(&db.layout)?.context("root password unknown")?;
+    let mut cmd = db.cmd(Binaries::db_client(&db.pkg, db.engine));
+    cmd.args(db.client_base_args());
+    if opts.relaxed {
+        cmd.arg("--init-command=SET SESSION sql_mode='NO_ENGINE_SUBSTITUTION'");
+    }
+    cmd.args([
+        "--max-allowed-packet=256M",
+        "--protocol=tcp",
+        "-h",
+        "127.0.0.1",
+        "-P",
+        &db.port.to_string(),
+        "-u",
+        "root",
+    ]);
+    if let Some(d) = &opts.database {
+        cmd.arg(d);
+    }
+    cmd.env("MYSQL_PWD", pw)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("running the database client")?;
+    let mut stdin = child.stdin.take().context("client stdin")?;
+    let mut stderr = child.stderr.take().context("client stderr")?;
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let (feed_failed, feed_stop) = (failed.clone(), stop.clone());
+    let feeder = std::thread::spawn(move || {
+        let mut reader = reader;
+        let r = std::io::copy(&mut reader, &mut stdin);
+        if matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe) {
+            feed_failed.store(true, Ordering::SeqCst);
+            // Hold stdin until the client is killed, so it cannot commit a truncated tail.
+            while !feed_stop.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        drop(stdin);
+        r
+    });
+
+    let mut last = u64::MAX;
+    let mut cancelled = false;
+    let mut killed = false;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if SQL_IMPORT_CANCEL.load(Ordering::SeqCst) && !cancelled {
+            cancelled = true;
+            let _ = child.kill();
+        }
+        if failed.load(Ordering::SeqCst) && !killed {
+            killed = true;
+            let _ = child.kill();
+        }
+        let done = counter.load(Ordering::Relaxed);
+        if last == u64::MAX || done >= last + 4 * 1024 * 1024 {
+            progress("import", done, total);
+            last = done;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    stop.store(true, Ordering::SeqCst);
+    let fed = feeder
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("feeder")));
+    let errs = err_reader.join().unwrap_or_default();
+    if cancelled {
+        bail!("import cancelled");
+    }
+    if failed.load(Ordering::SeqCst) {
+        bail!(READ_FAILED);
+    }
+    if !status.success() {
+        bail!("import failed: {}", client_errors(&errs));
+    }
+    fed.context("reading the SQL file")?;
+    progress("import", total, total);
+    Ok(())
+}
+
 /// Dump every database into `dest` (plain SQL).
 pub fn dump_all(db: &DbCtx, dest: &std::path::Path) -> Result<()> {
     let pw = root_password(&db.layout)?.context("root password unknown")?;
@@ -532,5 +828,122 @@ mod tests {
         assert!(t.chars().all(|c| c.is_ascii_alphanumeric()));
         assert!(is_valid_db_name("my_app-1"));
         assert!(!is_valid_db_name("drop table"));
+    }
+
+    // import_sql uses a process-wide running flag; serialise the tests that call it.
+    static IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn fake_ctx(root: &std::path::Path) -> DbCtx {
+        DbCtx {
+            engine: DbEngine::MariaDb,
+            port: 0,
+            pkg: Installed {
+                kind: crate::manifest::Kind::MariaDb,
+                version: "0.0.0".into(),
+                path: root.join("pkg"),
+                source: "test".into(),
+                installed_at: String::new(),
+                digests: Vec::new(),
+            },
+            data_dir: root.join("data"),
+            layout: Layout::new(root),
+        }
+    }
+
+    fn fake_mysql56(root: &std::path::Path) -> DbCtx {
+        let mut db = fake_ctx(root);
+        db.engine = DbEngine::MySql;
+        db.pkg.kind = crate::manifest::Kind::MySql;
+        db.pkg.version = "5.6.51".into();
+        std::fs::create_dir_all(&db.pkg.path).unwrap();
+        db
+    }
+
+    #[test]
+    fn mysql56_initialisation_differs_per_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fake_mysql56(dir.path());
+        // a data folder in the package must not change what Linux does
+        std::fs::create_dir_all(db.pkg.path.join("data")).unwrap();
+        let err = initialize_mysql56(&db, false).unwrap_err();
+        assert!(err.to_string().contains("scripts/mysql_install_db"));
+        let err = initialize_mysql56(&db, true).unwrap_err();
+        assert!(format!("{err:#}").contains("incomplete"));
+        assert!(!db.is_initialized());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mysql56_on_linux_still_runs_the_install_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fake_mysql56(dir.path());
+        let tool = db.pkg.path.join("scripts/mysql_install_db");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\n").unwrap();
+        fsutil::make_executable(&tool).unwrap();
+        initialize_mysql56(&db, false).unwrap();
+        let args = std::fs::read_to_string(db.pkg.path.join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "--no-defaults".to_string(),
+                format!("--basedir={}", db.pkg.path.display()),
+                format!("--datadir={}", db.data_dir.display()),
+                "--keep-my-cnf".to_string(),
+                "--skip-name-resolve".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn client_errors_truncates_long_lines_and_keeps_three() {
+        let long = format!("ERROR 1064 (42000) at line 7: {}", "x".repeat(300));
+        let stderr = format!("noise\n{long}\nERROR 2\nwarning\nERROR 3\nERROR 4\n");
+        let out = client_errors(&stderr);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| l.starts_with("ERROR")));
+        assert!(lines[0].ends_with('…'));
+        assert_eq!(lines[0].chars().count(), 241);
+        assert_eq!(lines[1], "ERROR 2");
+        assert_eq!(lines[2], "ERROR 3");
+        assert_eq!(
+            client_errors("no error lines"),
+            "the database client stopped with an error"
+        );
+    }
+
+    #[test]
+    fn invalid_database_name_rejected_before_opening_file() {
+        let _g = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = fake_ctx(dir.path());
+        let opts = SqlImportOptions {
+            database: Some("nama-tidak sah!".into()),
+            relaxed: false,
+        };
+        let err = import_sql(
+            &ctx,
+            &dir.path().join("tidak_ada.sql"),
+            &opts,
+            &|_, _, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "invalid database name");
+    }
+
+    #[test]
+    fn running_flag_released_after_error() {
+        let _g = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = fake_ctx(dir.path());
+        let missing = dir.path().join("tidak_ada.sql");
+        let opts = SqlImportOptions::default();
+        for _ in 0..2 {
+            let err = import_sql(&ctx, &missing, &opts, &|_, _, _| {}).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.starts_with("opening the SQL file"), "{msg}");
+            assert!(!msg.contains("already running"), "{msg}");
+        }
     }
 }
