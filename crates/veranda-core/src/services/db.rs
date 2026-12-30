@@ -415,11 +415,27 @@ mod tests {
     fn mysql56_conf_is_loopback_only_and_has_no_newer_options() {
         for windows in [false, true] {
             let text = conf(windows);
-            assert!(text.contains("\nbind-address = 127.0.0.1\n"));
+            // MySQL accepts `_` for `-` in option names
+            let binds: Vec<&str> = text
+                .lines()
+                .filter(|l| l.trim_start().replace('_', "-").starts_with("bind-address"))
+                .collect();
+            assert_eq!(binds, ["bind-address = 127.0.0.1"]);
             for newer in ["mysqlx", "innodb_redo_log_capacity", "innodb_flush_method"] {
                 assert!(!text.contains(newer), "{newer}");
             }
-            assert_eq!(text.contains("\nsocket = "), !windows);
+            let sockets: Vec<&str> = text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("socket"))
+                .collect();
+            // one for [client], one for [mysqld]
+            assert_eq!(sockets.len(), if windows { 0 } else { 2 }, "{sockets:?}");
+            for line in sockets {
+                assert!(
+                    line.starts_with("socket = \"") && line.ends_with("/mysql.sock\""),
+                    "{line}"
+                );
+            }
         }
     }
 }

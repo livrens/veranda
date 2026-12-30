@@ -1,0 +1,2 @@
+# Embedded with include_str!, so the checkout's line endings end up in the generated config files.
+/crates/veranda-core/src/templates/* text eol=lf
