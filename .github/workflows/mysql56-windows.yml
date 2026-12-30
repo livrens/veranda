@@ -35,7 +35,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p veranda-core --lib --no-run
-      # This machine may already have the Visual C++ runtime MySQL needs; a user's may not.
+      # MySQL 5.6 needs this runtime. It comes from this step; a user's computer may not have it yet.
+      - name: Install the Visual C++ 2010 runtime (x64)
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          VC_URL: https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x64.exe
+          VC_SHA256: f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP 'vcredist2010_x64.exe'
+          Invoke-WebRequest -Uri $env:VC_URL -OutFile $file
+
+          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+          if ($hash -ne $env:VC_SHA256) {
+            throw "SHA-256 mismatch: got $hash"
+          }
+
+          $signature = Get-AuthenticodeSignature -LiteralPath $file
+          $signer = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { 'none' }
+          if ($signature.Status -ne 'Valid' -or $signer -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+            throw "Signature rejected: status $($signature.Status), $($signature.StatusMessage), signer $signer"
+          }
+
+          $setup = Start-Process -FilePath $file -ArgumentList '/q', '/norestart' -Wait -PassThru
+          # 3010 means installed, restart pending
+          if ($setup.ExitCode -notin 0, 3010) {
+            throw "The installer failed with exit code $($setup.ExitCode)"
+          }
+
+          foreach ($name in 'msvcr100.dll', 'msvcp100.dll') {
+            $dll = Join-Path $env:SystemRoot "System32\$name"
+            if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+              throw "$name is missing from System32 after the install"
+            }
+          }
       - name: Install, start, use and stop MySQL 5.6.51
         shell: bash
         timeout-minutes: 30
