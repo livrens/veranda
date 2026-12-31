@@ -10,6 +10,76 @@ installers for Linux, Windows and macOS and attaches them to the GitHub release.
 
 ## [Unreleased]
 
+## [1.0.20] - 2026-12-31
+
+### Added
+- SSH: Veranda also offers the NIST key exchanges `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and
+  `ecdh-sha2-nistp521`, for servers that accept nothing newer. They come after the post-quantum and
+  curve25519 exchanges, which are still preferred.
+- Database: "Import SQL" on the Database page loads a `.sql`, `.sql.gz` or `.zip` file (with exactly
+  one `.sql` inside) into the running MariaDB or MySQL server, with progress and a stop button. The
+  target is the database named in the file, an existing one or a new one; "Relaxed mode" is for old
+  dumps with zero dates. The file runs as `root` and Veranda makes no backup first, so press Backup
+  before importing and only import files you trust.
+- Database: SQL import refuses an empty or damaged `.zip` entry and an empty file before anything is
+  created or loaded. When an import fails or is stopped after SQL was sent, it warns that part of
+  the data may already be loaded.
+- Database: MySQL 5.6.51 can be installed on Windows x86_64, for legacy projects only (it has had no
+  security fixes since 2021). It needs the Microsoft Visual C++ 2010 runtime (x64), which Veranda
+  does not install; when a runtime file is missing, Veranda names it and does not start the server.
+  It has not been tried on a regular Windows computer yet. "Import MySQL 5.6 data" is not available
+  on Windows; export the databases to `.sql` files and use "Import SQL" instead.
+
+### Changed
+- Database: `veranda db import` and restored bundles check a file like "Import SQL" does. An empty or
+  unreadable file is refused before anything is loaded (exit code 1), a file that breaks off midway
+  no longer reaches the server as if it were complete, and errors warn about partly loaded data only
+  when SQL was already sent. The file must be a regular file, not a pipe.
+- Database: names that start with `-` are refused when a database is created, dropped or chosen as
+  an import target, because the database tools would read them as an option.
+- Settings: the update option now says what it does: Veranda checks for updates on start and hourly.
+- Docs: the usage guides describe SQL import, its error messages and MySQL 5.6 on Windows.
+
+### Fixed
+- Database: installing MariaDB could download a plugin (`mariadb-plugin-tidesdb`) instead of the
+  server, because any archive with the right ending was accepted. Only the exact server archive of
+  the version is accepted now; without one, Veranda says so instead of guessing.
+- Database: a MariaDB or MySQL package without its server or client program is refused, and an
+  earlier installation of that version stays as it was. A wrong package installed before is shown as
+  incomplete on the Versions tab and can be reinstalled there; databases are not touched.
+- Services on Linux: a server that crashed or stopped by itself was still shown as running until
+  Veranda was closed, and Start did nothing. It is now shown as stopped and can be started again.
+  Stopping a server no longer waits for the full time limit after the server has already ended.
+- SSH keys: the errors for passphrase-protected keys now say what is wrong. Importing a key with the
+  wrong passphrase reports a wrong passphrase instead of an unreadable key, and changing a
+  passphrase without giving the current one says that it is missing instead of wrong.
+- Database: `veranda db import` and restored bundles read a `.sql.gz` made of several gzip parts to
+  the end; before, everything after the first part was left out without a warning.
+- Services on Linux and macOS: after a crash or a reboot, a leftover pid file could name another
+  program of the same user, and Stop would end that program. Veranda now checks that the process is
+  its own server before every signal; otherwise the service counts as stopped and the old pid file
+  is removed. When the process cannot be identified, it is left alone and an error says so.
+
+### Security
+- Database: SQL files, restored dumps and databases copied from another server are loaded with the
+  client's `--binary-mode`. Client commands inside the SQL, such as `\!`, `system`, `source` or
+  `tee`, no longer run on this computer; the load stops with an error instead. `DELIMITER` still
+  works. Line endings (`\r\n`) are kept as they are, and a `USE` line needs its semicolon. The SQL
+  still runs as `root`, so only load files you trust.
+- Database: the same loads also run with `--local-infile=0`, so the client never sends a file of this
+  computer. The server already refused `LOAD DATA LOCAL`; SQL that uses it stops with an error.
+- Downloads: when `etc/checksums.json` is damaged or cannot be read, installs and downloads are
+  refused with a message that names the file and how to recover. Before, a damaged record counted as
+  empty and was overwritten, so a changed download went unnoticed.
+- Downloads: the MySQL 5.6.51 archive for Windows is checked against a SHA-256 built into Veranda,
+  not against the MD5 file on the download server.
+- CI: every GitHub Action in the workflows is pinned to a commit instead of a tag or branch, and
+  builds and tests use the versions in `Cargo.lock` (`--locked`).
+- SSH library `russh` updated to 0.66.0, together with `rsa` 0.10.0, `crypto-bigint` 0.7.11 and
+  `curve25519-dalek` 5.1.0. ECDSA keys and passphrase-protected keys are optional parts of this
+  version; Veranda turns them on, so both keep working as in 1.0.19.
+- `serde_json` updated to 1.0.157 and `zbus` to 5.19.2.
+
 ## [1.0.19] - 2026-11-27
 
 ### Added

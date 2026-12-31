@@ -237,7 +237,7 @@ pub fn start(ctx: &Ctx) -> Result<()> {
     if process::running_pid(layout, PID).is_some() {
         return Ok(());
     }
-    process::clear_pid(layout, PID);
+    process::clear_stale_pid(layout, PID)?;
     super::ensure_port_free(db.port, "the database")?;
     ensure_runtime_libs(&db.pkg.path)?;
     if db.is_mysql56() {

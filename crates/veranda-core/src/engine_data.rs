@@ -4,7 +4,6 @@
 use crate::Veranda;
 use crate::config::DbEngine;
 use crate::migrate::{engine_by_id, engine_name};
-use crate::packages::Registry;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -49,19 +48,8 @@ pub fn list(app: &Veranda) -> Vec<EngineData> {
 /// or cannot be identified.
 pub fn is_running(app: &Veranda, engine: DbEngine) -> bool {
     let layout = &app.layout;
-    if crate::process::running_pid(layout, crate::migrate::MIGRATE_INSTANCE).is_some() {
-        return true;
-    }
-    let Some(pid) = crate::process::running_pid(layout, "db") else {
-        return false;
-    };
-    let (Some(exe), Ok(reg)) = (crate::process::pid_exe(pid), Registry::load(layout)) else {
-        return true;
-    };
-    let kind = crate::services::db::kind(engine);
-    reg.items
-        .iter()
-        .any(|i| i.kind == kind && exe.starts_with(&i.path))
+    crate::process::may_be_running(layout, crate::migrate::MIGRATE_INSTANCE)
+        || crate::process::may_run_from(layout, "db", crate::services::db::kind(engine))
 }
 
 /// Canonical data folder of `engine`; refused unless it is a real folder (not a link) directly

@@ -7,7 +7,7 @@ use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse, M
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, Disconnect};
+use russh::{Channel, ChannelMsg, Disconnect, Preferred, kex};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -226,8 +226,29 @@ impl client::Handler for ClientHandler {
     }
 }
 
+/// russh's defaults plus the NIST curves, which it does not offer by itself. They go right after
+/// curve25519; the rest of the list stays, including the strict-kex markers (Terrapin).
+fn preferred() -> Preferred {
+    let mut preferred = Preferred::DEFAULT;
+    let kex = preferred.kex.to_mut();
+    let at = kex
+        .iter()
+        .rposition(|n| n.as_ref().starts_with("curve25519-"))
+        .map_or(0, |i| i + 1);
+    kex.splice(
+        at..at,
+        [
+            kex::ECDH_SHA2_NISTP256,
+            kex::ECDH_SHA2_NISTP384,
+            kex::ECDH_SHA2_NISTP521,
+        ],
+    );
+    preferred
+}
+
 fn config(keepalive_secs: u32) -> Arc<client::Config> {
     Arc::new(client::Config {
+        preferred: preferred(),
         keepalive_interval: (keepalive_secs > 0)
             .then(|| Duration::from_secs(keepalive_secs as u64)),
         keepalive_max: 3,
@@ -670,4 +691,60 @@ pub async fn deploy_public_key(conn: &Connection, public_key: &str) -> Result<()
         bail!("could not install the key: {}", r.stderr.trim());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offers_post_quantum_kex_and_aes_ciphers() {
+        let cfg = config(0);
+        let kex: Vec<&str> = cfg.preferred.kex.iter().map(|n| n.as_ref()).collect();
+        assert_eq!(kex[0], "mlkem768x25519-sha256");
+        assert!(kex.contains(&"curve25519-sha256"));
+
+        let ciphers: Vec<&str> = cfg.preferred.cipher.iter().map(|n| n.as_ref()).collect();
+        let at = |name: &str| ciphers.iter().position(|c| *c == name).expect(name);
+        assert!(at("aes256-gcm@openssh.com") < at("aes256-ctr"));
+        assert!(at("aes256-ctr") < at("aes192-ctr"));
+        assert!(at("aes192-ctr") < at("aes128-ctr"));
+    }
+
+    #[test]
+    fn kex_order_keeps_markers_and_has_nothing_weak() {
+        let cfg = config(0);
+        let kex: Vec<&str> = cfg.preferred.kex.iter().map(|n| n.as_ref()).collect();
+        let expected = [
+            "mlkem768x25519-sha256",
+            "curve25519-sha256",
+            "curve25519-sha256@libssh.org",
+            "ecdh-sha2-nistp256",
+            "ecdh-sha2-nistp384",
+            "ecdh-sha2-nistp521",
+        ];
+        assert!(kex.starts_with(&expected), "{kex:?}");
+        assert!(kex.contains(&"kex-strict-c-v00@openssh.com"), "{kex:?}");
+        assert!(kex.contains(&"ext-info-c"), "{kex:?}");
+
+        // Everything russh offers by default is still there, in the same order.
+        let default = Preferred::DEFAULT;
+        let kept: Vec<&str> = kex
+            .iter()
+            .copied()
+            .filter(|n| !n.starts_with("ecdh-sha2-nistp"))
+            .collect();
+        let before: Vec<&str> = default.kex.iter().map(|n| n.as_ref()).collect();
+        assert_eq!(kept, before);
+        assert_eq!(cfg.preferred.cipher, default.cipher);
+        assert_eq!(cfg.preferred.mac, default.mac);
+        assert_eq!(cfg.preferred.key, default.key);
+
+        let ciphers = cfg.preferred.cipher.iter().map(|n| n.as_ref());
+        for name in kex.iter().copied().chain(ciphers) {
+            assert!(!name.ends_with("-sha1"), "{name}");
+            assert!(!name.contains("-cbc"), "{name}");
+            assert_ne!(name, "none");
+        }
+    }
 }

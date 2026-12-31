@@ -331,6 +331,9 @@ struct UiState {
     services: Vec<ServiceStatus>,
     sites: Vec<Site>,
     installed: Vec<Installed>,
+    /// `kind:version` of installed database packages without their programs; the UI offers to
+    /// install them again.
+    incomplete: Vec<String>,
     /// Runtimes managed by other tools (nvm, fnm, volta): shown, never touched.
     external: Vec<veranda_core::tools::ExternalRuntime>,
     /// nvm is installed: Node versions are installed through it instead of into `bin/node`.
@@ -385,6 +388,12 @@ fn get_state(state: State<'_, AppState>) -> CmdResult<UiState> {
         config: app.config.clone(),
         services,
         sites,
+        incomplete: reg
+            .items
+            .iter()
+            .filter(|i| i.is_incomplete())
+            .map(|i| format!("{}:{}", i.kind.id(), i.version))
+            .collect(),
         installed: reg.items,
         external: veranda_core::tools::external_node_versions(),
         nvm_available: veranda_core::tools::nvm_dir().is_some(),
@@ -1269,12 +1278,14 @@ async fn db_import_sql(
     state: State<'_, AppState>,
     path: String,
     database: Option<String>,
+    create: bool,
     relaxed: bool,
 ) -> CmdResult<()> {
     let app = open_app(&state)?;
     let db = db_ctx(&app)?;
     let opts = veranda_core::db::SqlImportOptions {
         database: database.filter(|d| !d.trim().is_empty()),
+        create,
         relaxed,
     };
     tauri::async_runtime::spawn_blocking(move || {

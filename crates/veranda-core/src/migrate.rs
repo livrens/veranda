@@ -598,9 +598,9 @@ impl<'a> DbProgress<'a> {
 /// `/*!999999\- enable the sandbox mode */`. MySQL's `mysql` client does not know the `\-`
 /// command and stops with "Unknown command '\-'" before the first real statement, so the
 /// line is dropped when it is the first thing in the stream. Harmless for MariaDB targets.
+/// Later versions write `/*M!999999\-`.
 fn strip_sandbox_header(chunk: &[u8]) -> &[u8] {
-    const MARK: &[u8] = b"/*!999999";
-    if chunk.starts_with(MARK) {
+    if chunk.starts_with(b"/*!999999") || chunk.starts_with(b"/*M!999999") {
         match chunk.iter().position(|&b| b == b'\n') {
             Some(i) => &chunk[i + 1..],
             None => &[],
@@ -717,22 +717,10 @@ fn transfer_database(
         .stderr(Stdio::piped());
     let mut dump = dump.spawn().context("starting mysqldump")?;
     let pipe = dump.stdout.take().context("dump pipe")?;
-    let mut load = db.cmd(Binaries::db_client(&db.pkg, db.engine));
-    load.args(db.client_base_args())
-        .args([
-            "--protocol=tcp",
-            "-h",
-            "127.0.0.1",
-            "-P",
-            &db.port.to_string(),
-            "-u",
-            "root",
-        ])
-        .env("MYSQL_PWD", root_pw)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut load = load.spawn().context("starting the database client")?;
+    let mut load = db
+        .loader(root_pw)
+        .spawn()
+        .context("starting the database client")?;
     // stderr of both tools is drained on its own threads: left unread, a few kilobytes of
     // warnings would fill the pipe and freeze the whole copy with both processes waiting.
     let drain = |stream: Option<std::process::ChildStderr>| {
@@ -1023,6 +1011,7 @@ fn import_from_engine(
     if crate::process::running_pid(layout, INSTANCE).is_some() {
         bail!("a previous migration server is still running; wait a moment and try again");
     }
+    crate::process::clear_stale_pid(layout, INSTANCE)?;
     let root_pw = if req.db_password.is_empty() {
         crate::db::root_password(layout)?.context("root password unknown")?
     } else {
@@ -1130,7 +1119,9 @@ fn import_from_engine(
     {
         std::thread::sleep(Duration::from_millis(200));
     }
-    let _ = crate::process::stop_named(layout, INSTANCE, Duration::from_secs(10));
+    if let Err(e) = crate::process::stop_named(layout, INSTANCE, Duration::from_secs(10)) {
+        report.errors.push(format!("{e:#}"));
+    }
     let _ = std::fs::remove_file(&conf);
     result
 }
@@ -1195,6 +1186,10 @@ mod sandbox_tests {
             strip_sandbox_header(dump),
             b"-- MariaDB dump\nCREATE DATABASE x;\n"
         );
+        assert_eq!(
+            strip_sandbox_header(b"/*M!999999\\- enable the sandbox mode */ \nSELECT 1;\n"),
+            b"SELECT 1;\n"
+        );
         let plain = b"-- MySQL dump 10.13\nCREATE DATABASE x;\n";
         assert_eq!(strip_sandbox_header(plain), plain);
         assert_eq!(strip_sandbox_header(b"/*!999999 no newline yet"), b"");
@@ -1204,6 +1199,75 @@ mod sandbox_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shell scripts stand in for the dump tool and the client; no server.
+    #[cfg(unix)]
+    #[test]
+    fn copied_databases_are_loaded_in_binary_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = DbCtx {
+            engine: DbEngine::MariaDb,
+            port: 0,
+            pkg: crate::packages::Installed {
+                kind: crate::manifest::Kind::MariaDb,
+                version: "0.0.0".into(),
+                path: dir.path().join("pkg"),
+                source: "test".into(),
+                installed_at: String::new(),
+                digests: Vec::new(),
+            },
+            data_dir: dir.path().join("data"),
+            layout: crate::Layout::new(dir.path()),
+        };
+        let bin = db.pkg.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let dump = "echo 'SELECT 1;'";
+        let client = "printf '%s\\n' \"$@\" > \"${0%/*}/args\"\nexec cat > \"${0%/*}/fed\"";
+        for (name, body) in [
+            ("mariadb-dump", dump),
+            ("mysqldump", dump),
+            ("mariadb", client),
+            ("mysql", client),
+        ] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fsutil::make_executable(&bin.join(name)).unwrap();
+        }
+        let req = Request {
+            platform: "folder".into(),
+            path: String::new(),
+            mode: "link".into(),
+            databases: true,
+            db_host: String::new(),
+            db_port: 0,
+            db_user: String::new(),
+            db_password: String::new(),
+        };
+        for (engine, version) in [
+            (DbEngine::MariaDb, "13.0.2"),
+            (DbEngine::MySql, "9.7.4"),
+            (DbEngine::MySql, "5.6.51"),
+        ] {
+            db.engine = engine;
+            db.pkg.version = version.into();
+            transfer_database(
+                &db,
+                &db,
+                &req,
+                "toko",
+                "dummy",
+                &Control::default(),
+                &|_| {},
+            )
+            .unwrap();
+            let args = std::fs::read_to_string(bin.join("args")).unwrap();
+            assert!(args.lines().any(|a| a == "--binary-mode"), "{args}");
+            let infile: Vec<_> = args.lines().filter(|a| a.contains("infile")).collect();
+            assert_eq!(infile, ["--local-infile=0"], "{version}");
+            assert_eq!(std::fs::read(bin.join("fed")).unwrap(), b"SELECT 1;\n");
+            std::fs::remove_file(bin.join("args")).unwrap();
+            std::fs::remove_file(bin.join("fed")).unwrap();
+        }
+    }
 
     #[test]
     fn folder_projects_skip_hidden_and_builtin() {

@@ -1965,8 +1965,8 @@ mod tests {
         assert!(cj["projects"].get(&notes_new).is_some(), "{cj}");
         assert!(cj["projects"].get(&notes_old).is_none());
         assert_eq!(
-            claude_slug("/home/livren/Kerja/api_mobile v2"),
-            "-home-livren-Kerja-api-mobile-v2"
+            claude_slug("/home/user/Projects/api_mobile v2"),
+            "-home-user-Projects-api-mobile-v2"
         );
         #[cfg(unix)]
         {

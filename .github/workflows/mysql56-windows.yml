@@ -31,10 +31,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p veranda-core --lib --no-run
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p veranda-core --lib --no-run
       # MySQL 5.6 needs this runtime. It comes from this step; a user's computer may not have it yet.
       - name: Install the Visual C++ 2010 runtime (x64)
         shell: pwsh
@@ -76,7 +78,7 @@ jobs:
         env:
           VERANDA_TEST_DIR: ${{ runner.temp }}
         run: |
-          cargo test -p veranda-core --lib real_mysql56_on_windows -- --ignored --nocapture 2>&1 | tee "$(cygpath -u "$VERANDA_TEST_DIR")/mysql56-test.txt"
+          cargo test --locked -p veranda-core --lib real_mysql56_on_windows -- --ignored --nocapture 2>&1 | tee "$(cygpath -u "$VERANDA_TEST_DIR")/mysql56-test.txt"
           # a renamed test would match nothing and still succeed
           grep -q " 1 passed; 0 failed" "$(cygpath -u "$VERANDA_TEST_DIR")/mysql56-test.txt"
       # The test prints its logs and removes its folder itself; this covers a test that was killed.

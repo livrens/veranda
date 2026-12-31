@@ -329,12 +329,16 @@ mod tests {
             let part = &old[0].parts[0];
             assert!(part.url.ends_with(&format!("/{file}")));
             assert_eq!(part.strip, 1);
-            match &part.checksum {
-                Checksum::Remote { url, name } => {
+            match (os, &part.checksum) {
+                (Os::Windows, Checksum::Sha256 { hex }) => {
+                    assert_eq!(hex.len(), 64, "{p}");
+                    assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{p}");
+                }
+                (Os::Linux, Checksum::Remote { url, name }) => {
                     assert_eq!(url, &format!("{}.md5", part.url));
                     assert_eq!(name, file);
                 }
-                _ => panic!("{p}: checksum must come from the .md5 file"),
+                (_, other) => panic!("{p}: unexpected checksum {other:?}"),
             }
             assert_ne!(m.latest(Kind::MySql, p).unwrap().version, "5.6.51");
         }

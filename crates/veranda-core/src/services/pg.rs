@@ -161,7 +161,7 @@ pub fn start(ctx: &Ctx) -> Result<()> {
     if process::running_pid(layout, PID).is_some() {
         return Ok(());
     }
-    process::clear_pid(layout, PID);
+    process::clear_stale_pid(layout, PID)?;
     super::ensure_port_free(pg.port, "PostgreSQL")?;
     if !pg.data_dir.join("PG_VERSION").is_file() {
         initialize(&pg).context("initialising the PostgreSQL data directory")?;

@@ -318,6 +318,67 @@ async fn adminer(c: &reqwest::Client, p: Platform) -> Result<Vec<Package>> {
 
 // ---------------------------------------------------------------- MariaDB / MySQL
 
+#[derive(Deserialize)]
+struct MariaDbLatest {
+    releases: std::collections::BTreeMap<String, MariaDbRelease>,
+}
+
+#[derive(Deserialize)]
+struct MariaDbRelease {
+    release_id: String,
+    files: Vec<MariaDbFile>,
+}
+
+#[derive(Deserialize)]
+struct MariaDbFile {
+    file_name: String,
+    file_download_url: String,
+    checksum: Option<MariaDbSum>,
+}
+
+#[derive(Deserialize)]
+struct MariaDbSum {
+    sha256sum: Option<String>,
+}
+
+/// Archive name of the MariaDB server. A release also lists plugins, debug builds and other
+/// packages with the same ending, so only this exact name is the server.
+fn mariadb_server_file(version: &str, p: Platform) -> Result<String> {
+    Ok(match (p.os, p.arch) {
+        (Os::Linux, Arch::X86_64) => format!("mariadb-{version}-linux-systemd-x86_64.tar.gz"),
+        (Os::Linux, Arch::Aarch64) => format!("mariadb-{version}-linux-systemd-aarch64.tar.gz"),
+        (Os::Windows, Arch::X86_64) => format!("mariadb-{version}-winx64.zip"),
+        _ => bail!("MariaDB has no official binaries for {p}; use MySQL or `brew install mariadb`"),
+    })
+}
+
+fn mariadb_server(rel: &MariaDbRelease, p: Platform) -> Result<Package> {
+    let name = mariadb_server_file(&rel.release_id, p)?;
+    let f = rel
+        .files
+        .iter()
+        .find(|f| f.file_name == name)
+        // The UI matches this text to show a translated message.
+        .with_context(|| {
+            format!(
+                "MariaDB {} has no server package for {p}: {name} is not in the official file list",
+                rel.release_id
+            )
+        })?;
+    let url = f.file_download_url.replacen("http://", "https://", 1);
+    let checksum = match f.checksum.as_ref().and_then(|s| s.sha256sum.clone()) {
+        Some(h) => Checksum::Sha256 { hex: h },
+        None => Checksum::Tofu,
+    };
+    Ok(pkg(
+        Kind::MariaDb,
+        &rel.release_id,
+        p,
+        "mariadb.org",
+        vec![part(url, checksum, 1)],
+    ))
+}
+
 async fn mariadb(c: &reqwest::Client, p: Platform) -> Result<Vec<Package>> {
     #[derive(Deserialize)]
     struct Majors {
@@ -328,36 +389,12 @@ async fn mariadb(c: &reqwest::Client, p: Platform) -> Result<Vec<Package>> {
         release_id: String,
         release_status: String,
     }
-    #[derive(Deserialize)]
-    struct Latest {
-        releases: std::collections::BTreeMap<String, Rel>,
-    }
-    #[derive(Deserialize)]
-    struct Rel {
-        release_id: String,
-        files: Vec<File>,
-    }
-    #[derive(Deserialize)]
-    struct File {
-        file_name: String,
-        file_download_url: String,
-        os: Option<String>,
-        cpu: Option<String>,
-        checksum: Option<Sum>,
-    }
-    #[derive(Deserialize)]
-    struct Sum {
-        sha256sum: Option<String>,
-    }
-    let (os, cpu, suffix) = match (p.os, p.arch) {
-        (Os::Linux, Arch::X86_64) => ("Linux", "x86_64", "-x86_64.tar.gz"),
-        (Os::Linux, Arch::Aarch64) => ("Linux", "aarch64", "-aarch64.tar.gz"),
-        (Os::Windows, Arch::X86_64) => ("Windows", "x86_64", "-winx64.zip"),
-        _ => bail!("MariaDB has no official binaries for {p}; use MySQL or `brew install mariadb`"),
-    };
+    // Unsupported platforms are refused before any request.
+    mariadb_server_file("0", p)?;
     let text = fetch_text(c, "https://downloads.mariadb.org/rest-api/mariadb/").await?;
     let majors: Majors = serde_json::from_str(&text)?;
     let mut out = Vec::new();
+    let mut missing: Option<anyhow::Error> = None;
     for major in majors
         .major_releases
         .iter()
@@ -374,40 +411,25 @@ async fn mariadb(c: &reqwest::Client, p: Platform) -> Result<Vec<Package>> {
         else {
             continue;
         };
-        let Ok(latest) = serde_json::from_str::<Latest>(&text) else {
+        let Ok(latest) = serde_json::from_str::<MariaDbLatest>(&text) else {
             continue;
         };
         let Some(rel) = latest.releases.values().next() else {
             continue;
         };
-        let f = rel
-            .files
-            .iter()
-            .filter(|f| f.os.as_deref() == Some(os) && f.cpu.as_deref() == Some(cpu))
-            .filter(|f| f.file_name.ends_with(suffix) && !f.file_name.contains("debug"))
-            .find(|f| f.file_name.contains("systemd") || os == "Windows")
-            .or_else(|| {
-                rel.files.iter().find(|f| {
-                    f.os.as_deref() == Some(os)
-                        && f.cpu.as_deref() == Some(cpu)
-                        && f.file_name.ends_with(suffix)
-                })
-            });
-        let Some(f) = f else { continue };
-        let url = f.file_download_url.replacen("http://", "https://", 1);
-        let checksum = match f.checksum.as_ref().and_then(|s| s.sha256sum.clone()) {
-            Some(h) => Checksum::Sha256 { hex: h },
-            None => Checksum::Tofu,
-        };
-        out.push(pkg(
-            Kind::MariaDb,
-            &rel.release_id,
-            p,
-            "mariadb.org",
-            vec![part(url, checksum, 1)],
-        ));
+        match mariadb_server(rel, p) {
+            Ok(x) => out.push(x),
+            Err(e) => {
+                tracing::warn!("{e:#}");
+                missing.get_or_insert(e);
+            }
+        }
     }
-    Ok(out)
+    // One release without a server package is left out; the error counts only when none has one.
+    match missing {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
+    }
 }
 
 /// MySQL has no version API; probe the CDN for newer patch releases of each supported branch.
@@ -806,6 +828,108 @@ mod tests {
 
     fn versions_of(pk: &[Package]) -> Vec<&str> {
         pk.iter().map(|p| p.version.as_str()).collect()
+    }
+
+    const ARM: Platform = Platform {
+        os: Os::Linux,
+        arch: Arch::Aarch64,
+    };
+    const WINDOWS: Platform = Platform {
+        os: Os::Windows,
+        arch: Arch::X86_64,
+    };
+
+    fn mariadb_release(version: &str, names: &[&str]) -> MariaDbRelease {
+        let files: Vec<_> = names
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "file_name": n,
+                    "file_download_url": format!("http://example.test/{version}/{n}"),
+                    "os": "Linux", "cpu": "x86_64",
+                    "checksum": { "sha256sum": format!("hash of {n}") }
+                })
+            })
+            .collect();
+        let text = serde_json::json!({
+            "releases": { version: { "release_id": version, "files": files } }
+        })
+        .to_string();
+        serde_json::from_str::<MariaDbLatest>(&text)
+            .unwrap()
+            .releases
+            .into_values()
+            .next()
+            .unwrap()
+    }
+
+    const TIDESDB: &str = "mariadb-plugin-tidesdb-13.1.2-5.2.1-linux-systemd-x86_64.tar.gz";
+
+    #[test]
+    fn mariadb_plugin_listed_first_is_not_the_server() {
+        let server = "mariadb-13.1.2-linux-systemd-x86_64.tar.gz";
+        let rel = mariadb_release("13.1.2", &[TIDESDB, server]);
+        let got = mariadb_server(&rel, LINUX).unwrap();
+        assert_eq!(got.version, "13.1.2");
+        assert_eq!(
+            got.parts[0].url,
+            format!("https://example.test/13.1.2/{server}")
+        );
+        assert_eq!(
+            got.parts[0].checksum,
+            Checksum::Sha256 {
+                hex: format!("hash of {server}")
+            }
+        );
+    }
+
+    #[test]
+    fn mariadb_without_exact_server_name_is_an_error() {
+        for other in [
+            TIDESDB,
+            "mariadb-debug-13.1.2-linux-systemd-x86_64.tar.gz",
+            "mariadb-13.1.2-linux-systemd-x86_64-debug.tar.gz",
+            "mariadb-13.1.2-linux-x86_64.tar.gz",
+            "mariadb-13.1.2-linux-systemd-aarch64.tar.gz",
+            "mariadb-13.1.1-linux-systemd-x86_64.tar.gz",
+            "mariadb-13.1.20-linux-systemd-x86_64.tar.gz",
+            "mariadb-13.1.2-winx64.zip",
+        ] {
+            let e = mariadb_server(&mariadb_release("13.1.2", &[other]), LINUX)
+                .expect_err(other)
+                .to_string();
+            assert!(e.contains("MariaDB 13.1.2 has no server package"), "{e}");
+        }
+    }
+
+    #[test]
+    fn mariadb_names_follow_the_platform() {
+        let names = [
+            "mariadb-plugin-tidesdb-13.1.2-5.2.1-winx64.zip",
+            "mariadb-13.1.2-winx64-debugsymbols.zip",
+            "mariadb-13.1.2-winx64.zip",
+            "mariadb-13.1.2-linux-systemd-x86_64.tar.gz",
+            "mariadb-13.1.2-linux-systemd-aarch64.tar.gz",
+        ];
+        let rel = mariadb_release("13.1.2", &names);
+        for (p, want) in [(WINDOWS, names[2]), (LINUX, names[3]), (ARM, names[4])] {
+            let url = &mariadb_server(&rel, p).unwrap().parts[0].url;
+            assert_eq!(url.rsplit('/').next(), Some(want));
+        }
+        let plugin_only = mariadb_release("13.1.2", &names[..2]);
+        assert!(mariadb_server(&plugin_only, WINDOWS).is_err());
+    }
+
+    #[test]
+    fn mariadb_names_match_the_built_in_list() {
+        let m = Manifest::builtin().unwrap();
+        let mut seen = 0;
+        for x in m.packages.iter().filter(|x| x.kind == Kind::MariaDb) {
+            let name = mariadb_server_file(&x.version, x.platform()).unwrap();
+            assert!(x.parts[0].url.ends_with(&format!("/{name}")));
+            seen += 1;
+        }
+        assert!(seen > 0);
     }
 
     #[test]

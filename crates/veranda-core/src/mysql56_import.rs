@@ -223,30 +223,25 @@ impl Work {
 
 impl Drop for Work {
     fn drop(&mut self) {
-        stop_server(&self.layout);
+        let _ = stop_server(&self.layout);
         let _ = std::fs::remove_dir_all(&self.root);
         let _ = std::fs::remove_dir_all(&self.run);
         let _ = std::fs::remove_file(&self.owner);
     }
 }
 
-/// SIGTERM is a clean shutdown for mysqld. Only a process that is mysqld is signalled.
-fn stop_server(layout: &Layout) {
-    if let Some(pid) = process::read_pid(layout, INSTANCE) {
-        if process::pid_exe(pid).is_some_and(|e| e.file_name().is_some_and(|n| n == "mysqld")) {
-            let _ = process::stop_pid(pid, Duration::from_secs(30));
-        }
-        process::clear_pid(layout, INSTANCE);
-    }
+/// SIGTERM is a clean shutdown for mysqld.
+fn stop_server(layout: &Layout) -> Result<()> {
+    process::stop_named(layout, INSTANCE, Duration::from_secs(30))
 }
 
 /// Leftovers of an import that was killed (the app has `panic = "abort"`, so `Drop` does not
 /// run then): the server is stopped and only folders carrying our marker are deleted.
-fn cleanup_stale(layout: &Layout) {
-    stop_server(layout);
+fn cleanup_stale(layout: &Layout) -> Result<()> {
+    stop_server(layout)?;
     let _ = std::fs::remove_dir_all(layout.run().join(INSTANCE));
     let Ok(rd) = std::fs::read_dir(layout.data()) else {
-        return;
+        return Ok(());
     };
     for e in rd.flatten() {
         let p = e.path();
@@ -257,6 +252,7 @@ fn cleanup_stale(layout: &Layout) {
             let _ = std::fs::remove_dir_all(&p);
         }
     }
+    Ok(())
 }
 
 /// Mark this process as the one importing; refused while another Veranda process does.
@@ -273,7 +269,7 @@ fn claim(layout: &Layout) -> Result<PathBuf> {
     {
         bail!("another Veranda window or command is already importing MySQL 5.6 data");
     }
-    cleanup_stale(layout);
+    cleanup_stale(layout)?;
     fsutil::write_atomic(&owner, std::process::id().to_string().as_bytes())?;
     Ok(owner)
 }
@@ -346,7 +342,15 @@ fn start_server(layout: &Layout, pkg: &Installed, work: &Work) -> Result<()> {
             "--event-scheduler=OFF",
         ])
         .current_dir(&pkg.path);
-    process::spawn_detached(layout, INSTANCE, cmd)?;
+    let pid = process::spawn_detached(layout, INSTANCE, cmd)?;
+    // `nice` replaces itself with mysqld; until then the process is not recognised as ours
+    let started = Instant::now();
+    while process::running_pid(layout, INSTANCE).is_none()
+        && process::is_pid_alive(pid)
+        && started.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 

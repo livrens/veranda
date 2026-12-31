@@ -170,7 +170,7 @@ pub async fn move_finish(
             continue;
         };
         if veranda_core::packages::Registry::load(&app.layout)
-            .map(|r| r.find(kind, &pk.version).is_some())
+            .map(|r| r.is_ready(kind, &pk.version))
             .unwrap_or(false)
         {
             continue;

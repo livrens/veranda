@@ -40,3 +40,4 @@ ATURAN.md
 .env
 # data plugin context-mode (keputusan Bos 2026-12-04): hanya lokal
 .context-mode/
+.vault-home/

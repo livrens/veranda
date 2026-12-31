@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/veranda-core", "apps/cli"]
 
 [workspace.package]
-version = "1.0.19"
+version = "1.0.20"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -47,7 +47,7 @@ regex = "1.13.1"
 which = "8.0.6"
 tempfile = "3.27.0"
 # Remote (SSH/SFTP/terminal) stack: pure Rust, ring crypto (shared with rustls).
-russh = { version = "0.66.0", default-features = false, features = ["ring", "flate2", "rsa", "key-encryption"] }
+russh = { version = "0.66.0", default-features = false, features = ["ring", "flate2", "rsa", "key-ecdsa", "key-encryption", "kex-mlkem", "kex-ecdh", "cipher-aes-gcm", "cipher-aes-ctr"] }
 russh-sftp = "3.0.1"
 portable-pty = "0.9.0"
 keyring = "4.2.0"

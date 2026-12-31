@@ -84,13 +84,29 @@ function toast(msg, cls = "") {
   setTimeout(close, cls === "bad" ? 6000 : 2800);
   logActivity(msg, cls === "bad" ? "bad" : cls === "ok" ? "ok" : "");
 }
+// Translated text for an unusable etc/checksums.json (download.rs); text before it is kept.
+const ledgerText = (m) => m.replace(/the checksum record (.+?) is damaged or cannot be read;[^]*$/, (_, file) => t("pkg.ledgerBad", { file }));
+// Same for a database package that is not the server (packages.rs, resolve.rs).
+const packageText = (m) => m
+  .replace(/the (MariaDB|MySQL) (\S+) package does not contain the program ([^\s;]+);[^]*$/, (_, name, version, program) => t("pkg.noProgram", { name, version, program }))
+  .replace(/MariaDB (\S+) has no server package for ([^\s:]+): (\S+) is not in the official file list/, (_, version, platform, file) => t("pkg.noServer", { version, platform, file }));
+// Same for a file that could not be loaded into the database (db.rs).
+const sqlPartial = /\npart of the data may already be loaded$/;
+const importText = (m) => m
+  .replace(/the \.sql file inside the zip is damaged[^]*$/, () => t("sqlImp.zipDamaged"))
+  .replace(/reading the file failed during the import;[^]*$/, () => t("sqlImp.readFailed"))
+  .replace(/the SQL file is damaged or cannot be read;[^]*$/, () => t("sqlImp.fileDamaged"))
+  .replace(/the SQL file is empty;[^]*$/, () => t("sqlImp.empty"))
+  .replace(sqlPartial, () => `. ${t("sqlImp.partial")}`);
+// Same for a recorded server process that cannot be identified (process.rs).
+const processText = (m) => m.replace(/cannot tell whether process (\d+) is Veranda's (\S+) server, so it was left alone; if it is another program, delete (.+?) and try again/, (_, pid, name, file) => t("svc.pidUnknown", { pid, name, file }));
 // Translated text for known MySQL 5.6 errors of the core (services/db.rs, mysql56_*.rs).
 const errText = (e) => {
-  const m = typeof e === "string" ? e : e?.message || String(e);
+  const m = processText(packageText(ledgerText(typeof e === "string" ? e : e?.message || String(e))));
   if (m.includes("libncurses.so.5")) return t("m56.noNcurses");
-  const vc = m.match(/the runtime file (\S+) is missing\. It should come with (.+?) \(x64\)/);
+  const vc = m.match(/the runtime file (\S+) is missing\. It comes with (.+?) \(x64\)/);
   if (vc) return t("m56.noVc", { dll: vc[1], product: vc[2] });
-  if (m.includes("a Visual C++ runtime may be missing")) return t("m56.vcMaybe");
+  if (m.includes("Visual C++ 2010 Redistributable (x64) may be missing")) return t("m56.vcMaybe");
   if (m.includes("data folder is not available on Windows")) return t("m56.noWindows");
   return m;
 };
@@ -725,11 +741,12 @@ function renderService() {
       const isRemoving = removing && removing.kind === kind && removing.version === v;
       const isNodeDef = kind === "node" && isInst && nodeDefault() === v;
       const eol = isEol(kind, v) ? ` <span class="pill warn" title="${esc(t("ver.eolWarn", { name: m.label, version: v }))}">${t("ver.eol")}</span>` : "";
-      const status = (inUse ? `<span class="state on"><i></i>${t("ver.inUse")}</span>` : isNodeDef ? `<span class="state on"><i></i>${t("ver.default")}</span>` : isInst ? `<span class="pill ok">${t("ver.installed")}</span>` : v === newest ? `<span class="pill accent">${t("ver.newest")}</span>` : "") + eol;
+      const broken = isInst && (state.incomplete || []).includes(`${kind}:${v}`);
+      const status = (broken ? `<span class="pill warn" title="${esc(t("ver.incompleteHint"))}">${t("ver.incomplete")}</span>` : inUse ? `<span class="state on"><i></i>${t("ver.inUse")}</span>` : isNodeDef ? `<span class="state on"><i></i>${t("ver.default")}</span>` : isInst ? `<span class="pill ok">${t("ver.installed")}</span>` : v === newest ? `<span class="pill accent">${t("ver.newest")}</span>` : "") + eol;
       const nodeDefBtn = kind === "node" && isInst && !isNodeDef && !isInstalling && !isRemoving ? `<button class="btn small" data-node-default="${esc(v)}" title="${t("ver.defaultHint")}">${ICONS.check}<span>${t("btn.setDefault")}</span></button>` : "";
       const action = isInstalling ? progressMarkup(installing)
         : isRemoving ? `<span class="state busy">${ICONS.spinner}${t("pkg.removing")}</span>`
-        : isInst ? `<button class="btn small subtle" data-remove="${kind}" data-version="${esc(v)}" ${installing || removing ? "disabled" : ""}>${ICONS.trash}<span>${t("btn.remove")}</span></button>`
+        : isInst ? `${broken ? `<button class="btn small primary" data-install="${kind}" data-version="${esc(v)}" ${installing || removing ? "disabled" : ""}>${t("btn.reinstall")}</button>` : ""}<button class="btn small subtle" data-remove="${kind}" data-version="${esc(v)}" ${installing || removing ? "disabled" : ""}>${ICONS.trash}<span>${t("btn.remove")}</span></button>`
         : `<button class="btn small primary" data-install="${kind}" data-version="${esc(v)}" ${installing || removing ? "disabled" : ""}>${kind === "node" && state.nvm_available ? t("btn.installNvm") : t("btn.install")}</button>`;
       return `<div class="vrow ${inUse ? "inuse" : ""} ${isInstalling ? "installing" : ""} ${isRemoving ? "removing" : ""} ${upstreamFresh && !isInst ? "fresh" : ""}" data-row="${kind}:${esc(v)}">
         <span class="v">${esc(v)}</span><span class="src">${esc(source)}</span><span>${status}</span><span class="act">${nodeDefBtn}${action}</span></div>`;
@@ -1160,7 +1177,7 @@ $("#form-restore").onsubmit = async (ev) => {
     html += repLine("", t("move.skipped"), r.skipped) + repLine("bad", t("move.failed"), r.failed);
     if (f.elements.finish.checked) {
       const fin = await invoke("move_finish", { req: { manifest: r.manifest, packages: r.manifest.packages, repos: r.repos_to_clone, extensions: r.manifest.vscode_extensions, tools: f.elements.winget.checked && move.canWinget ? r.tools_missing : [], database_dumps: r.database_dumps } });
-      html += repLine("ok", t("move.installed"), fin.installed) + repLine("bad", t("move.failed"), fin.failed);
+      html += repLine("ok", t("move.installed"), fin.installed) + repLine("bad", t("move.failed"), fin.failed.map((m) => importText(packageText(ledgerText(m)))));
     }
     if (r.tools_missing.length && !(f.elements.winget.checked && move.canWinget)) html += repLine("", t("move.leftOut"), r.tools_missing.map((x) => `${x.label} (winget install --id ${x.winget})`));
     $("#restore-report").innerHTML = html; $("#restore-report").classList.remove("hidden");
@@ -1368,7 +1385,7 @@ $("#form-mysql56").onsubmit = async (ev) => {
     /* accounts may carry host addresses: collapsed by default */
     const accounts = r.accounts.length ? `<details class="rep"><summary><b>${t("m56.accounts")} (${r.accounts.length})</b></summary><ul>${r.accounts.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></details>` : "";
     const head = `<div class="rep"><b>${esc(t("m56.versions", { from: r.source_version, to: r.target_version }))}</b><br>${esc(t("m56.backup", { file: r.backup }))}</div>`;
-    rep.innerHTML = head + (line("ok", t("m56.moved"), r.moved) + line("", t("migrate.skipped"), r.skipped) + line("bad", t("m56.failed"), r.failed) + line("bad", t("m56.mismatched"), r.mismatched) + line("", t("m56.notes"), r.notes) || `<div class="rep">${t("migrate.nothing")}</div>`) + accounts;
+    rep.innerHTML = head + (line("ok", t("m56.moved"), r.moved) + line("", t("migrate.skipped"), r.skipped) + line("bad", t("m56.failed"), r.failed.map(importText)) + line("bad", t("m56.mismatched"), r.mismatched) + line("", t("m56.notes"), r.notes) || `<div class="rep">${t("migrate.nothing")}</div>`) + accounts;
     toast(t("m56.done", { moved: r.moved.length, skipped: r.skipped.length, failed: r.failed.length + r.mismatched.length }), r.failed.length || r.mismatched.length ? "info" : "ok");
   } catch (e) { rep.innerHTML = `<div class="rep bad"><b>${esc(typeof e === "string" ? e : String(e))}</b></div>`; fail(e); }
   rep.classList.remove("hidden"); box.classList.add("hidden"); btn.disabled = false; m56Busy = false;
@@ -1466,21 +1483,18 @@ $("#form-sql-import").onsubmit = async (ev) => {
   const run = $("#btn-sql-import-run"), stop = $("#btn-sql-import-stop");
   sqlImpBusy = true; run.disabled = true; rep.classList.add("hidden");
   try {
-    if (database === "__new__") {
-      database = f.elements.newdb.value.trim();
-      await invoke("db_create", { name: database });
-      await loadDbList();
-    }
+    const create = database === "__new__";
+    if (create) database = f.elements.newdb.value.trim();
     $(".fill", box).style.width = "0%"; $(".pct", box).textContent = "0%"; $(".txt", box).textContent = "";
     box.classList.remove("hidden"); stop.classList.remove("hidden");
-    await invoke("db_import_sql", { path, database: database || null, relaxed: f.elements.relaxed.checked });
+    await invoke("db_import_sql", { path, database: database || null, create, relaxed: f.elements.relaxed.checked });
     rep.innerHTML = `<div class="rep ok"><b>${esc(t("sqlImp.done"))}</b></div>`;
     toast(t("sqlImp.done"), "ok");
   } catch (e) {
     const msg = typeof e === "string" ? e : String(e);
-    const shown = /inside the zip is damaged/.test(msg) ? t("sqlImp.zipDamaged")
-      : /reading the file failed during the import/.test(msg) ? t("sqlImp.readFailed") : msg;
+    const shown = /^import cancelled/.test(msg) ? t("sqlImp.cancelled") : importText(msg.replace(sqlPartial, ""));
     rep.innerHTML = `<div class="rep bad"><b>${esc(shown)}</b></div>`;
+    if (sqlPartial.test(msg)) rep.innerHTML += `<div class="rep">${esc(t("sqlImp.partial"))}</div>`;
     if (/1067|Invalid default value|Incorrect datetime/i.test(String(e)) && !f.elements.relaxed.checked) rep.innerHTML += `<div class="rep">${esc(t("sqlImp.tryRelaxed"))}</div>`;
   }
   rep.classList.remove("hidden"); box.classList.add("hidden"); stop.classList.add("hidden");

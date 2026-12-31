@@ -18,7 +18,7 @@ if the user never opens the settings.
 - Downloads are HTTPS only (`https_only(true)` in the HTTP client, rustls, certificate validation).
 - Each package carries a checksum: SHA-256/SHA-512 where upstream publishes one, remote checksum
   files (Caddy, Node.js, Composer, phpMyAdmin, Apache Lounge, Valkey), MD5 where that is all the
-  vendor offers (MySQL). Sources with no checksum at all (static-php builds, nginx.org zips) fall
+  vendor offers (MySQL; the MySQL 5.6 zip for Windows has a pinned SHA-256 instead). Sources with no checksum at all (static-php builds, nginx.org zips) fall
   back to **trust-on-first-use**: the SHA-256 is recorded in `etc/checksums.json`, and any later
   download of the same URL with different content is refused.
 - Archives are extracted with `enclosed_name()` / component validation (no `..`, no absolute paths),

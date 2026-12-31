@@ -1070,7 +1070,7 @@ async fn move_cmd(cmd: MoveCmd, json: bool) -> Result<()> {
                 let Ok(kind) = pk.kind.parse::<Kind>() else {
                     continue;
                 };
-                if reg.find(kind, &pk.version).is_some() {
+                if reg.is_ready(kind, &pk.version) {
                     continue;
                 }
                 let pkg = match builtin

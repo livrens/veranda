@@ -286,7 +286,7 @@ mod tests {
             "spaces ignored, one step of drift accepted"
         );
         assert_eq!(totp_verify(secret, "000000", 59).unwrap(), None);
-        assert!(totp_uri(secret, "QA IndoGold").contains("Veranda:QA_IndoGold?secret="));
+        assert!(totp_uri(secret, "QA Contoh").contains("Veranda:QA_Contoh?secret="));
         assert_eq!(totp_new_secret().len(), 32);
     }
 }

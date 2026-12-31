@@ -177,6 +177,8 @@ pub async fn download(
     checksum: &Checksum,
     progress: Option<&ProgressFn>,
 ) -> Result<String> {
+    // An unusable record is refused before anything is fetched.
+    Ledger::load(layout)?;
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let mut last: Option<anyhow::Error> = None;
@@ -417,10 +419,18 @@ pub struct Ledger {
 impl Ledger {
     pub fn load(layout: &Layout) -> Result<Self> {
         match std::fs::read_to_string(layout.checksums_file()) {
-            Ok(t) => Ok(serde_json::from_str(&t).unwrap_or_default()),
+            Ok(t) => serde_json::from_str(&t).map_err(|e| Self::unusable(layout, &e.to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(Self::unusable(layout, &e.to_string())),
         }
+    }
+
+    /// The UI matches the first sentence to show a translated message.
+    fn unusable(layout: &Layout, cause: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "the checksum record {} is damaged or cannot be read; nothing was installed. Restore it from a backup, or rename it and try again: Veranda then starts a new record and can no longer tell whether earlier downloads changed ({cause})",
+            layout.checksums_file().display()
+        )
     }
 
     pub fn check_and_record(mut self, layout: &Layout, url: &str, sha256: &str) -> Result<()> {
@@ -486,6 +496,57 @@ mod tests {
             32
         );
         assert!(find_in_checksum_file(t3, "other.zip").is_none());
+    }
+
+    #[test]
+    fn missing_checksum_record_starts_empty_and_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        std::fs::create_dir_all(layout.etc()).unwrap();
+        let ledger = Ledger::load(&layout).unwrap();
+        assert!(ledger.entries.is_empty());
+        assert!(!layout.checksums_file().exists());
+        ledger
+            .check_and_record(&layout, "https://example.test/a", "aa")
+            .unwrap();
+        let ledger = Ledger::load(&layout).unwrap();
+        assert_eq!(ledger.entries["https://example.test/a"], "aa");
+        let err = ledger.check_and_record(&layout, "https://example.test/a", "bb");
+        assert!(err.unwrap_err().to_string().contains("changed since"));
+    }
+
+    #[test]
+    fn damaged_checksum_record_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        std::fs::create_dir_all(layout.etc()).unwrap();
+        let file = layout.checksums_file();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = client().unwrap();
+        for data in [&b""[..], b"{\"entries\": {\"https://a", b"\xff\xfe\x00"] {
+            std::fs::write(&file, data).unwrap();
+            let dest = dir.path().join("a.zip");
+            let loaded = Ledger::load(&layout).unwrap_err().to_string();
+            // refused before any request; the closed port is only a safety net
+            let got = rt.block_on(download(
+                &client,
+                &layout,
+                "https://127.0.0.1:1/a.zip",
+                &dest,
+                &Checksum::Tofu,
+                None,
+            ));
+            for msg in [loaded, got.unwrap_err().to_string()] {
+                assert!(msg.contains(&file.display().to_string()), "{msg}");
+                assert!(msg.contains("is damaged or cannot be read"), "{msg}");
+                assert!(msg.contains("rename it"), "{msg}");
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), data);
+            assert!(!dest.exists());
+        }
     }
 
     #[test]

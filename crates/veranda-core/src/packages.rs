@@ -23,6 +23,13 @@ pub struct Installed {
     pub digests: Vec<String>,
 }
 
+impl Installed {
+    /// A database package without its server or client program.
+    pub fn is_incomplete(&self) -> bool {
+        missing_program(self.kind, &self.path, Platform::current()).is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Registry {
     #[serde(default)]
@@ -139,6 +146,11 @@ impl Registry {
             .find(|i| i.kind == kind && i.version == version)
     }
 
+    /// Registered and usable: a package that lacks its programs has to be installed again.
+    pub fn is_ready(&self, kind: Kind, version: &str) -> bool {
+        self.find(kind, version).is_some_and(|i| !i.is_incomplete())
+    }
+
     pub fn newest(&self, kind: Kind) -> Option<&Installed> {
         self.list(kind).into_iter().next()
     }
@@ -156,6 +168,23 @@ impl Registry {
 
 pub fn package_dir(layout: &Layout, kind: Kind, version: &str) -> PathBuf {
     layout.bin_kind(kind.id()).join(version)
+}
+
+/// The server or client program a database package in `dir` lacks. Only regular files count;
+/// MariaDB ships the old `mysql*` names too, on Linux as links to the `mariadb*` programs.
+fn missing_program(kind: Kind, dir: &Path, p: Platform) -> Option<String> {
+    let needed: &[&[&str]] = match kind {
+        Kind::MariaDb => &[&["mariadbd", "mysqld"], &["mariadb", "mysql"]],
+        Kind::MySql => &[&["mysqld"], &["mysql"]],
+        _ => return None,
+    };
+    let present = |name: &str| {
+        std::fs::symlink_metadata(dir.join("bin").join(p.exe(name))).is_ok_and(|m| m.is_file())
+    };
+    needed
+        .iter()
+        .find(|names| !names.iter().any(|n| present(n)))
+        .map(|names| p.exe(names[0]))
 }
 
 /// Download, verify, extract and register a package. Safe to call again (reinstalls).
@@ -178,7 +207,6 @@ pub async fn install(
     }
     download::clear_cancel();
     let client = download::client()?;
-    let final_dir = package_dir(layout, pkg.kind, &pkg.version);
     let staging = layout
         .bin_kind(pkg.kind.id())
         .join(format!(".staging-{}", pkg.version));
@@ -232,9 +260,29 @@ pub async fn install(
         let _ = fsutil::remove_dir_all_if_exists(&staging);
         return Err(e);
     }
+    activate(layout, pkg, &staging, digests)
+}
 
+/// Put an unpacked package in place of the installed one and register it. A database package
+/// without its programs is refused before the installed version is touched.
+fn activate(
+    layout: &Layout,
+    pkg: &Package,
+    staging: &Path,
+    digests: Vec<String>,
+) -> Result<Installed> {
+    if let Some(program) = missing_program(pkg.kind, staging, Platform::current()) {
+        let _ = fsutil::remove_dir_all_if_exists(staging);
+        // The UI matches this text to show a translated message.
+        bail!(
+            "the {} {} package does not contain the program {program}; nothing was installed and an earlier installation was left as it was",
+            pkg.kind.display(),
+            pkg.version
+        );
+    }
+    let final_dir = package_dir(layout, pkg.kind, &pkg.version);
     fsutil::remove_dir_all_if_exists(&final_dir)?;
-    std::fs::rename(&staging, &final_dir)
+    std::fs::rename(staging, &final_dir)
         .with_context(|| format!("moving into {}", final_dir.display()))?;
 
     let installed = Installed {
@@ -654,6 +702,180 @@ mod tests {
         assert_eq!(again.items.len(), 1);
         assert!(text.matches("\"kind\"").count() == 2);
         let _ = again;
+    }
+
+    fn db_package(kind: Kind, version: &str) -> Package {
+        let p = Platform::current();
+        Package {
+            kind,
+            version: version.into(),
+            os: p.os,
+            arch: p.arch,
+            parts: Vec::new(),
+            source: "test".into(),
+            notes: String::new(),
+        }
+    }
+
+    fn put(dir: &Path, rel: &str, text: &str) {
+        let f = dir.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+
+    fn staging(layout: &Layout, kind: Kind, version: &str) -> PathBuf {
+        let d = layout
+            .bin_kind(kind.id())
+            .join(format!(".staging-{version}"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn database_packages_need_server_and_client() {
+        use crate::platform::{Arch, Os};
+        let platform = |os| Platform {
+            os,
+            arch: Arch::X86_64,
+        };
+        let (linux, windows) = (platform(Os::Linux), platform(Os::Windows));
+        let missing = |kind, p, files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for f in files {
+                put(dir.path(), f, "x");
+            }
+            missing_program(kind, dir.path(), p)
+        };
+        let none: Option<String> = None;
+        let (maria, my) = (Kind::MariaDb, Kind::MySql);
+        assert_eq!(
+            missing(maria, linux, &["bin/mariadbd", "bin/mariadb"]),
+            none
+        );
+        assert_eq!(missing(maria, linux, &["bin/mysqld", "bin/mysql"]), none);
+        assert_eq!(missing(my, linux, &["bin/mysqld", "bin/mysql"]), none);
+        assert_eq!(
+            missing(maria, windows, &["bin/mariadbd.exe", "bin/mysql.exe"]),
+            none
+        );
+        assert_eq!(
+            missing(my, windows, &["bin/mysqld.exe", "bin/mysql.exe"]),
+            none
+        );
+        let lacks = |name: &str| Some(name.to_string());
+        assert_eq!(
+            missing(maria, linux, &["lib/plugin/ha_tidesdb.so"]),
+            lacks("mariadbd")
+        );
+        assert_eq!(missing(maria, linux, &["bin/mariadbd"]), lacks("mariadb"));
+        assert_eq!(missing(my, linux, &["bin/mysqld"]), lacks("mysql"));
+        assert_eq!(
+            missing(my, windows, &["bin/mysqld", "bin/mysql"]),
+            lacks("mysqld.exe")
+        );
+        assert_eq!(
+            missing(my, linux, &["bin/mariadbd", "bin/mariadb"]),
+            lacks("mysqld")
+        );
+        // a folder with the right name is not a program
+        assert_eq!(
+            missing(my, linux, &["bin/mysqld/x", "bin/mysql"]),
+            lacks("mysqld")
+        );
+        assert_eq!(missing(Kind::Php, linux, &[]), none);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_programs_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "bin/mysql", "x");
+        put(dir.path(), "real", "x");
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("bin/mysqld")).unwrap();
+        let p = Platform::current();
+        assert!(missing_program(Kind::MySql, dir.path(), p).is_some());
+        // the usual MariaDB layout: old names link to the new programs
+        put(dir.path(), "bin/mariadbd", "x");
+        put(dir.path(), "bin/mariadb", "x");
+        assert!(missing_program(Kind::MariaDb, dir.path(), p).is_none());
+    }
+
+    #[test]
+    fn package_without_programs_leaves_the_installed_version_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path());
+        layout.ensure().unwrap();
+        let p = Platform::current();
+        for (kind, server, client) in [
+            (Kind::MariaDb, "mariadbd", "mariadb"),
+            (Kind::MySql, "mysqld", "mysql"),
+        ] {
+            let pkg = db_package(kind, "13.1.2");
+            let good = staging(&layout, kind, "13.1.2");
+            let server = format!("bin/{}", p.exe(server));
+            put(&good, &server, "good server");
+            put(&good, &format!("bin/{}", p.exe(client)), "good client");
+            let first = activate(&layout, &pkg, &good, vec!["first".into()]).unwrap();
+            // a neighbour's staging folder is not ours to clean
+            let other = staging(&layout, kind, "12.0.1");
+
+            let bad = staging(&layout, kind, "13.1.2");
+            put(&bad, "lib/plugin/ha_tidesdb.so", "plugin");
+            let e = activate(&layout, &pkg, &bad, vec!["second".into()])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("package does not contain the program"), "{e}");
+            assert!(!bad.exists() && other.exists());
+            let text = std::fs::read_to_string(first.path.join(&server)).unwrap();
+            assert_eq!(text, "good server");
+            let reg = Registry::load(&layout).unwrap();
+            assert_eq!(reg.find(kind, "13.1.2").unwrap().digests, ["first"]);
+            assert!(reg.is_ready(kind, "13.1.2"));
+        }
+    }
+
+    #[test]
+    fn wrong_package_can_be_installed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path());
+        layout.ensure().unwrap();
+        let p = Platform::current();
+        let base = "https://example.test/mariadb-13.1.2";
+        // what an older Veranda left behind: plugin folder, registry entry, checksum record
+        let dir = package_dir(&layout, Kind::MariaDb, "13.1.2");
+        put(&dir, "lib/plugin/ha_tidesdb.so", "plugin");
+        let mut reg = Registry::default();
+        reg.items.push(Installed {
+            kind: Kind::MariaDb,
+            version: "13.1.2".into(),
+            path: dir.clone(),
+            source: "mariadb.org".into(),
+            installed_at: "now".into(),
+            digests: vec!["aa".into()],
+        });
+        reg.save(&layout).unwrap();
+        let record = |url: &str, sha: &str| {
+            download::Ledger::load(&layout)
+                .unwrap()
+                .check_and_record(&layout, url, sha)
+        };
+        record(&format!("{base}/plugin.tar.gz"), "aa").unwrap();
+        let reg = Registry::load(&layout).unwrap();
+        assert!(reg.find(Kind::MariaDb, "13.1.2").is_some());
+        assert!(!reg.is_ready(Kind::MariaDb, "13.1.2"));
+
+        // the server has its own URL, so the plugin's hash is never compared with it
+        record(&format!("{base}/server.tar.gz"), "bb").unwrap();
+        let good = staging(&layout, Kind::MariaDb, "13.1.2");
+        put(&good, &format!("bin/{}", p.exe("mariadbd")), "x");
+        put(&good, &format!("bin/{}", p.exe("mariadb")), "x");
+        let pkg = db_package(Kind::MariaDb, "13.1.2");
+        activate(&layout, &pkg, &good, vec!["bb".into()]).unwrap();
+        let reg = Registry::load(&layout).unwrap();
+        assert!(reg.is_ready(Kind::MariaDb, "13.1.2"));
+        assert_eq!(reg.list(Kind::MariaDb).len(), 1);
+        assert_eq!(reg.items[0].digests, ["bb"]);
+        assert!(!dir.join("lib/plugin/ha_tidesdb.so").exists());
     }
 
     #[test]

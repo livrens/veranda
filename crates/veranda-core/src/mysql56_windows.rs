@@ -224,16 +224,15 @@ pub fn ensure_vc_runtime(program: &Path) -> Result<()> {
 
 fn missing_vc_message(dll: &str) -> String {
     format!(
-        "MySQL 5.6 cannot start: the runtime file {dll} is missing. It should come with \
-         {} (x64) from Microsoft; that version is inferred from the file name and not confirmed. \
-         Veranda does not install it for you",
+        "MySQL 5.6 cannot start: the runtime file {dll} is missing. It comes with \
+         {} (x64) from Microsoft. Veranda does not install it for you",
         vc_product(dll)
     )
 }
 
 /// Appended when the server ends without listening although no missing DLL was found.
-pub const VC_MAYBE: &str = "If the logs are empty, a Visual C++ runtime may be missing; which \
-     version MySQL 5.6 needs is not confirmed";
+pub const VC_MAYBE: &str = "If the logs are empty, Visual C++ 2010 Redistributable (x64) may be \
+     missing; MySQL 5.6 needs it";
 
 #[cfg(test)]
 #[path = "mysql56_live_test.rs"]
@@ -355,7 +354,9 @@ mod tests {
         assert_eq!(missing_vc_dll(&exe, &dirs).as_deref(), Some("msvcr120.dll"));
         let msg = missing_vc_message("msvcr120.dll");
         assert!(msg.contains("runtime file msvcr120.dll is missing"));
-        assert!(msg.contains("2013") && msg.contains("not confirmed"));
+        assert!(msg.contains("It comes with Visual C++ 2013 Redistributable (x64)"));
+        let msg = missing_vc_message("msvcr100.dll");
+        assert!(msg.contains("It comes with Visual C++ 2010 Redistributable (x64)"));
         std::fs::write(sys.join("msvcr120.dll"), "").unwrap();
         assert_eq!(missing_vc_dll(&exe, &dirs), None);
         assert_eq!(vc_number("vcruntime140_1.dll"), Some(140));

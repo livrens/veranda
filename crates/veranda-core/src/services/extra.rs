@@ -101,7 +101,7 @@ pub fn start(which: Which, ctx: &Ctx) -> Result<()> {
     if process::running_pid(layout, which.pid_name()).is_some() {
         return Ok(());
     }
-    process::clear_pid(layout, which.pid_name());
+    process::clear_stale_pid(layout, which.pid_name())?;
     let p = port(which, cfg);
     super::ensure_port_free(p, which.name())?;
     let data = data_dir(which, layout, cfg);

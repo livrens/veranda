@@ -455,7 +455,7 @@ pub fn start(ctx: &Ctx) -> Result<()> {
     if process::running_pid(layout, PID).is_some() {
         return reload(ctx);
     }
-    process::clear_pid(layout, PID);
+    process::clear_stale_pid(layout, PID)?;
     let bin = server.binary(ctx);
     if !bin.is_file() {
         bail!("web server binary not found: {}", bin.display());

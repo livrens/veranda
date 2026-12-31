@@ -84,21 +84,66 @@ old engine still has the previous one; type it in the password field.
 MySQL 5.6 receives no security fixes since 2021; the version list marks it **unsupported** and
 shows a warning. Use it only for legacy projects. It keeps its data in its own folder,
 `data/mysql-5.6`, and never opens `data/mysql` (Veranda refuses to start it on a folder written
-by MySQL 8.0 or newer). The download is checked against the MD5 published next to the archive.
+by MySQL 8.0 or newer). The download is checked against a SHA-256 built into
+Veranda on Windows, and against the MD5 published next to the archive on Linux.
 The data folder is created with `mysql_install_db` on Linux and copied from the package's own
 `data` folder on Windows (never over existing files), the root password is set with
 `SET PASSWORD … = PASSWORD(…)`, and the server listens on `127.0.0.1` only.
 
-**Windows:** this version has not been tried on a real Windows computer yet. It needs a Microsoft
-Visual C++ runtime (x64); which version is not confirmed. If a runtime file is missing, Veranda
-names it and does not start the server; install the runtime yourself. **Import MySQL 5.6 data** is
-not available on Windows: export the databases to `.sql` files and import those.
+**Windows:** this version has not been tried on a regular Windows computer yet. It needs Microsoft
+Visual C++ 2010 Redistributable (x64). If a runtime file is missing, Veranda names it and does not
+start the server; install the runtime yourself. **Import MySQL 5.6 data** is not available on
+Windows: export the databases to `.sql` files and import those.
 
 **Linux:** it needs system libraries: `sudo apt install libaio1 libnuma1 perl` (on Ubuntu 24.04 and newer
 the first package is `libaio1t64`; Veranda links `libaio.so.1` inside the package itself). Its
 `mysql` client also needs `libncurses.so.5`, which Ubuntu 24.04 and newer no longer ship. On
 such systems Veranda does not start MySQL 5.6; move its databases to MariaDB with **Import MySQL
 5.6 data** on the Database page instead.
+
+### Import an SQL file
+**Import SQL** on the Database page loads a `.sql`, a `.sql.gz` or a `.zip` with exactly one `.sql`
+inside into the running MariaDB/MySQL server.
+
+**Before you start**
+- The database server must be running.
+- Press **Backup** first. Veranda does not make a backup before an import and cannot undo one.
+- Import only files you trust: the statements run as `root` and can change or delete any database,
+  not only the one you pick as the target.
+- A file that uses `LOAD DATA LOCAL` fails to import: Veranda does not let SQL read files of this
+  computer. Export the rows as `INSERT` statements instead.
+
+**Steps**
+1. Database page → **Import SQL**, then choose the file with **Browse**.
+2. Pick the **Target database**: *As written in the file (USE)*, an existing database, or
+   *Create a new database…*. The target is only the default; a `USE` in the file still wins. Names
+   may contain letters, digits, `_` and `-` (at most 64) and must not start with `-`; an existing
+   database whose name breaks these rules is refused as a target. A new database is created after
+   the file passed its checks.
+3. Tick **Relaxed mode** only for old dumps with zero dates. It applies to this import only.
+4. Press **Import**. **Stop import** ends it. Only one import runs at a time.
+
+**If an import fails or is stopped**
+- The import ends at the first SQL error. Statements that already ran are **not rolled back**, so
+  tables and rows may be partly loaded. A database made with *Create a new database…* stays.
+- To start over, delete the partly loaded database and import again, or restore your backup.
+- The warning that part of the data may already be loaded appears only when SQL was already being sent.
+- An empty file, or one with only spaces and blank lines, is refused before anything is created or
+  loaded; this also covers the contents of a `.sql.gz` or `.zip`.
+
+| Message | Meaning |
+| --- | --- |
+| `import failed: ERROR … at line N` | The server refused a statement near that line; what came before it may be loaded. |
+| `import failed: ERROR 2002` or `2003` | The server cannot be reached. Start the database. |
+| Import stopped | You stopped the import. With the warning about partly loaded data, SQL was already being sent; without it, nothing was loaded. |
+| The SQL file is empty | There is nothing to import; nothing was created or loaded. |
+| The SQL file is damaged or cannot be read | The check before the import failed; nothing was loaded. |
+| Reading the file failed during the import | The file is cut off or damaged; part of the data may be loaded. |
+| The .sql file inside the zip is damaged | The check before the import failed; nothing was loaded. |
+| `the zip must contain exactly one .sql file` | Extract the zip and import the files one by one. |
+| `opening the SQL file` | The file is missing or cannot be read. |
+| `invalid database name` | The target name has a character that is not allowed or starts with `-`. |
+| `running the database client` | The client program of the database package is missing or does not start. |
 
 ## 5. Logs
 
@@ -195,6 +240,12 @@ not contain stay as they are. So restoring onto a computer that already has data
 same-named files come from the bundle, everything else is kept. Database dumps are loaded into
 the running database (started if needed) by the finish step, or later with
 `veranda db import <file>`; databases with the same name are overwritten by the dump.
+
+`veranda db import` and the finish step load a `.sql` or gzip file and check it like **Import SQL**:
+an empty or unreadable file is refused before anything is loaded, and an error says that part of the
+data may already be loaded only when SQL was already being sent. The command then ends with exit
+code 1. It needs a regular file, not a pipe. In the finish step such a dump is listed as failed and
+the other steps continue.
 
 A bundle is a snapshot, not a sync: make a fresh one right before you switch computers.
 

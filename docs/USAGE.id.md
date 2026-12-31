@@ -80,15 +80,16 @@ MySQL 5.6 tidak mendapat perbaikan keamanan sejak 2021; daftar versi menandainya
 didukung lagi** dan menampilkan peringatan. Pakai hanya untuk proyek lama. Datanya disimpan di
 folder tersendiri, `data/mysql-5.6`, dan tidak pernah membuka `data/mysql` (Veranda menolak
 menjalankannya pada folder yang ditulis MySQL 8.0 atau yang lebih baru). Unduhan diperiksa
-dengan MD5 resmi yang terbit di samping arsipnya. Folder data dibuat dengan `mysql_install_db`
+dengan SHA-256 yang tertanam di Veranda untuk Windows, dan dengan MD5 resmi yang terbit di samping
+arsipnya untuk Linux. Folder data dibuat dengan `mysql_install_db`
 di Linux dan disalin dari folder `data` bawaan paket di Windows (tidak pernah menimpa berkas yang
 ada), kata sandi root diatur dengan `SET PASSWORD … = PASSWORD(…)`, dan server hanya mendengarkan
 `127.0.0.1`.
 
-**Windows:** versi ini belum pernah dicoba di komputer Windows sungguhan. Dibutuhkan runtime
-Microsoft Visual C++ (x64); versinya belum dipastikan. Bila ada berkas runtime yang tidak ada,
-Veranda menyebutkan namanya dan tidak menjalankan server; pasang runtime itu sendiri. **Impor data
-MySQL 5.6** tidak tersedia di Windows: ekspor database ke berkas `.sql`, lalu impor berkas itu.
+**Windows:** versi ini belum pernah dicoba di komputer Windows biasa. Dibutuhkan Microsoft
+Visual C++ 2010 Redistributable (x64). Bila ada berkas runtime yang tidak ada, Veranda
+menyebutkan namanya dan tidak menjalankan server; pasang runtime itu sendiri. **Impor data MySQL
+5.6** tidak tersedia di Windows: ekspor database ke berkas `.sql`, lalu impor berkas itu.
 
 **Linux:** pustaka sistem yang dibutuhkan: `sudo apt install libaio1 libnuma1 perl` (di Ubuntu 24.04 dan
 yang lebih baru paket pertama bernama `libaio1t64`; Veranda menautkan `libaio.so.1` di dalam
@@ -102,6 +103,51 @@ membuka kembali dialog beserta hasilnya. **Jeda** menahan salinan (tidak ada yan
 dilanjutkan); **Batalkan setelah database ini** menyelesaikan database yang sedang disalin lalu
 berhenti, dan tekanan kedua, **Hentikan sekarang**, memutus salinan berjalan (database itu
 disalin ulang lain kali). Setiap hasil juga dicatat di `logs/migrate.log`.
+
+### Mengimpor berkas SQL
+**Impor SQL** di halaman Database memuat berkas `.sql`, `.sql.gz`, atau `.zip` yang berisi tepat
+satu `.sql` ke server MariaDB/MySQL yang sedang berjalan.
+
+**Sebelum mulai**
+- Server database harus berjalan.
+- Tekan **Backup** lebih dahulu. Veranda tidak membuat cadangan sebelum impor dan tidak dapat
+  membatalkan hasilnya.
+- Impor hanya berkas yang Anda percayai: pernyataannya dijalankan sebagai `root` dan dapat mengubah
+  atau menghapus database mana pun, bukan hanya database tujuan yang dipilih.
+- Berkas yang memakai `LOAD DATA LOCAL` gagal diimpor: Veranda tidak mengizinkan SQL membaca berkas di
+  komputer ini. Ekspor barisnya sebagai pernyataan `INSERT`.
+
+**Langkah**
+1. Halaman Database → **Impor SQL**, lalu tentukan berkasnya dengan tombol **Pilih**.
+2. Pilih **Database tujuan**: *Sesuai isi berkas (USE)*, database yang sudah ada, atau
+   *Buat database baru…*. Tujuan hanya menjadi bawaan; `USE` di dalam berkas tetap menang. Nama
+   boleh berisi huruf, angka, `_`, dan `-` (paling banyak 64) dan tidak boleh diawali `-`; database
+   yang sudah ada dengan nama di luar ketentuan itu ditolak sebagai tujuan. Database baru dibuat
+   setelah berkas lolos pemeriksaan.
+3. Centang **Mode longgar** hanya untuk dump lama bertanggal nol. Berlaku untuk impor ini saja.
+4. Tekan **Impor**. **Hentikan impor** mengakhirinya. Hanya satu impor yang berjalan pada satu waktu.
+
+**Bila impor gagal atau dihentikan**
+- Impor berakhir pada galat SQL pertama. Pernyataan yang sudah dijalankan **tidak dibatalkan**,
+  jadi tabel dan baris mungkin termuat sebagian. Database dari *Buat database baru…* tetap ada.
+- Untuk mengulang, hapus database yang termuat sebagian lalu impor lagi, atau pulihkan cadangan.
+- Peringatan bahwa sebagian data mungkin sudah termuat hanya muncul bila SQL sudah mulai dikirim.
+- Berkas kosong, atau yang hanya berisi spasi dan baris kosong, ditolak sebelum ada yang dibuat atau
+  dimuat; berlaku juga untuk isi `.sql.gz` dan `.zip`.
+
+| Pesan | Arti |
+| --- | --- |
+| `import failed: ERROR … at line N` | Server menolak pernyataan di sekitar baris itu; yang sebelumnya mungkin sudah termuat. |
+| `import failed: ERROR 2002` atau `2003` | Server tidak dapat dihubungi. Jalankan database. |
+| Impor dihentikan | Impor Anda hentikan. Bila peringatan sebagian data ikut muncul, SQL sudah mulai dikirim; bila tidak, belum ada yang dimuat. |
+| Berkas SQL kosong | Tidak ada yang dapat diimpor; tidak ada yang dibuat atau dimuat. |
+| Berkas SQL rusak atau tidak dapat dibaca | Pemeriksaan sebelum impor gagal; tidak ada yang dimuat. |
+| Pembacaan berkas gagal saat impor | Berkas terpotong atau rusak; sebagian data mungkin sudah termuat. |
+| Berkas .sql di dalam zip rusak | Pemeriksaan sebelum impor gagal; tidak ada yang dimuat. |
+| `the zip must contain exactly one .sql file` | Ekstrak zip itu, lalu impor berkasnya satu per satu. |
+| `opening the SQL file` | Berkas tidak ada atau tidak dapat dibaca. |
+| `invalid database name` | Nama tujuan memuat karakter yang tidak diizinkan atau diawali `-`. |
+| `running the database client` | Program klien dari paket database tidak ada atau tidak dapat dijalankan. |
 
 ## 5. Logs
 
@@ -199,6 +245,12 @@ paket tetap seperti semula. Jadi memulihkan ke komputer yang sudah berisi data b
 menggabungkan keduanya: file bernama sama diambil dari paket, sisanya dipertahankan. Dump
 database dimuat ke database yang berjalan (dinyalakan bila perlu) oleh langkah penyelesaian, atau
 nanti dengan `veranda db import <file>`; database bernama sama ditimpa oleh dump.
+
+`veranda db import` dan langkah penyelesaian memuat berkas `.sql` atau gzip dan memeriksanya seperti
+**Impor SQL**: berkas kosong atau tidak terbaca ditolak sebelum ada yang dimuat, dan galat menyebut
+sebagian data mungkin sudah termuat hanya bila SQL sudah mulai dikirim. Perintah itu lalu berakhir
+dengan kode keluar 1. Berkasnya harus berkas biasa, bukan pipa. Pada langkah penyelesaian, dump
+seperti itu dicatat gagal dan langkah lain tetap berjalan.
 
 Paket adalah potret sesaat, bukan sinkronisasi: buat yang baru tepat sebelum pindah komputer.
 

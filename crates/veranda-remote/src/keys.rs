@@ -78,13 +78,7 @@ pub fn generate(dir: &Path, label: &str, kind: &str, passphrase: Option<&str>) -
 pub fn import(dir: &Path, label: &str, text: &str, passphrase: Option<&str>) -> Result<KeyMeta> {
     let text = text.trim().to_string() + "\n";
     let encrypted = looks_encrypted(&text);
-    let key = match russh::keys::decode_secret_key(&text, passphrase.filter(|p| !p.is_empty())) {
-        Ok(k) => k,
-        Err(e) if encrypted && passphrase.is_none_or(|p| p.is_empty()) => {
-            bail!("this key is passphrase-protected; enter its passphrase ({e})")
-        }
-        Err(e) => bail!("cannot read the key: {e}"),
-    };
+    let key = decode(&text, passphrase)?;
     let id = crate::new_id();
     write_key(dir, &id, &text)?;
     meta_for(&id, label, &key, encrypted)
@@ -105,11 +99,19 @@ pub fn load(dir: &Path, id: &str, passphrase: Option<&str>) -> Result<PrivateKey
     let path = key_file(dir, id);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading key {}", path.display()))?;
-    russh::keys::decode_secret_key(&text, passphrase.filter(|p| !p.is_empty())).map_err(|e| {
-        if looks_encrypted(&text) {
-            anyhow::anyhow!("wrong passphrase ({e})")
-        } else {
+    decode(&text, passphrase)
+}
+
+/// An empty passphrase counts as none; missing, wrong and unreadable give distinct errors.
+fn decode(text: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    russh::keys::decode_secret_key(text, passphrase).map_err(|e| {
+        if !looks_encrypted(text) {
             anyhow::anyhow!("cannot read the key: {e}")
+        } else if passphrase.is_none() {
+            anyhow::anyhow!("this key is passphrase-protected; enter its passphrase ({e})")
+        } else {
+            anyhow::anyhow!("wrong passphrase ({e})")
         }
     })
 }
@@ -209,5 +211,101 @@ mod tests {
         delete(&d, &again.id).unwrap();
         assert!(!key_file(&d, &again.id).exists());
         assert!(import(&d, "bad", "not a key", None).is_err());
+    }
+
+    const RIGHT: &str = "correct-horse-battery";
+    const WRONG: &str = "tr0ub4dor-and-3";
+    const MISSING_MSG: &str = "this key is passphrase-protected";
+    const WRONG_MSG: &str = "wrong passphrase";
+    const UNREADABLE_MSG: &str = "cannot read the key";
+
+    /// Fails unless the error starts with `expected` and leaks neither passphrase.
+    #[track_caller]
+    fn assert_error<T>(result: Result<T>, expected: &str) {
+        let e = result.err().expect("an error");
+        assert!(e.to_string().starts_with(expected), "{e}");
+        let full = format!("{e:#} {e:?}");
+        assert!(!full.contains(RIGHT) && !full.contains(WRONG), "leaked");
+    }
+
+    #[test]
+    fn protected_key_load_tells_missing_from_wrong_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("keys");
+        for kind in ["ed25519", "ecdsa"] {
+            let m = generate(&d, "locked", kind, Some(RIGHT)).unwrap();
+            assert!(m.encrypted);
+            assert!(looks_encrypted(&export_private(&d, &m.id).unwrap()));
+
+            let key = load(&d, &m.id, Some(RIGHT)).unwrap();
+            assert!(!key.is_encrypted());
+            assert_eq!(fingerprint(key.public_key()), m.fingerprint);
+
+            assert_error(load(&d, &m.id, Some(WRONG)), WRONG_MSG);
+            assert_error(load(&d, &m.id, None), MISSING_MSG);
+            assert_error(load(&d, &m.id, Some("")), MISSING_MSG);
+        }
+    }
+
+    #[test]
+    fn protected_key_import_needs_its_passphrase_and_stays_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let d = dir.path().join("keys");
+        let m = generate(&source, "locked", "ed25519", Some(RIGHT)).unwrap();
+        let text = export_private(&source, &m.id).unwrap();
+
+        assert_error(import(&d, "copy", &text, Some(WRONG)), WRONG_MSG);
+        assert_error(import(&d, "copy", &text, None), MISSING_MSG);
+        assert_error(import(&d, "copy", &text, Some("")), MISSING_MSG);
+        assert_error(import(&d, "copy", "not a key", Some(RIGHT)), UNREADABLE_MSG);
+        assert!(!d.exists(), "a rejected import must not store a key");
+
+        let copy = import(&d, "copy", &text, Some(RIGHT)).unwrap();
+        assert!(copy.encrypted);
+        assert_eq!(copy.fingerprint, m.fingerprint);
+        assert!(!serde_json::to_string(&copy).unwrap().contains(RIGHT));
+        let stored = export_private(&d, &copy.id).unwrap();
+        assert!(looks_encrypted(&stored));
+        assert!(!stored.contains(RIGHT));
+        assert_error(load(&d, &copy.id, None), MISSING_MSG);
+        assert!(load(&d, &copy.id, Some(RIGHT)).is_ok());
+    }
+
+    #[test]
+    fn plain_key_works_with_or_without_a_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("keys");
+        // An empty passphrase at creation means no encryption.
+        for created_with in [None, Some("")] {
+            let m = generate(&d, "plain", "ed25519", created_with).unwrap();
+            assert!(!m.encrypted);
+            assert!(!looks_encrypted(&export_private(&d, &m.id).unwrap()));
+            for given in [None, Some(""), Some(RIGHT)] {
+                let key = load(&d, &m.id, given).unwrap();
+                assert_eq!(fingerprint(key.public_key()), m.fingerprint);
+            }
+        }
+    }
+
+    #[test]
+    fn change_passphrase_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("keys");
+        let m = generate(&d, "locked", "ed25519", Some(RIGHT)).unwrap();
+        let before = export_private(&d, &m.id).unwrap();
+
+        let new = Some("a-new-one");
+        assert_error(change_passphrase(&d, &m.id, Some(WRONG), new), WRONG_MSG);
+        assert_error(change_passphrase(&d, &m.id, None, new), MISSING_MSG);
+        assert!(
+            export_private(&d, &m.id).unwrap() == before,
+            "a refused change must leave the file alone"
+        );
+
+        assert!(change_passphrase(&d, &m.id, Some(RIGHT), new).unwrap());
+        assert_error(load(&d, &m.id, Some(RIGHT)), WRONG_MSG);
+        let key = load(&d, &m.id, new).unwrap();
+        assert_eq!(fingerprint(key.public_key()), m.fingerprint);
     }
 }

@@ -176,9 +176,10 @@ source = "mysql.com"
 parts = [{ url = "https://cdn.mysql.com/Downloads/MySQL-9.7/mysql-9.7.4-winx64.zip", archive = "zip", checksum = { algo = "md5", hex = "e05aaa40639d8548e0f68b7a70685a3b" }, strip = 1 }]
 
 # MySQL 5.6 is end of life (no security fixes since 2021); kept for legacy projects, Linux and
-# Windows x86_64 only. Its data lives in data/mysql-5.6. The MD5 is read from the archive's .md5
-# file at download. The Windows zip (452005649 bytes) was downloaded once: its MD5 matches and its
-# file list has data/ with every file Veranda requires. It has not been tried on Windows yet.
+# Windows x86_64 only. Its data lives in data/mysql-5.6. Linux: the MD5 is read from the archive's
+# .md5 file at download. Windows: the SHA-256 is pinned here, taken from a download (452005649 bytes)
+# whose MD5 matches the official .md5 file (bd4029698670ab42800dcdc409f78cad). Its file list has
+# data/ with every file Veranda requires. It has not been tried on Windows yet.
 [[packages]]
 kind = "mysql"
 version = "5.6.51"
@@ -195,7 +196,7 @@ os = "windows"
 arch = "x86_64"
 source = "mysql.com (archive)"
 notes = "end of life"
-parts = [{ url = "https://cdn.mysql.com/archives/mysql-5.6/mysql-5.6.51-winx64.zip", archive = "zip", checksum = { algo = "remote", url = "https://cdn.mysql.com/archives/mysql-5.6/mysql-5.6.51-winx64.zip.md5", name = "mysql-5.6.51-winx64.zip" }, strip = 1 }]
+parts = [{ url = "https://cdn.mysql.com/archives/mysql-5.6/mysql-5.6.51-winx64.zip", archive = "zip", checksum = { algo = "sha256", hex = "d14a63e1dda1a257b57f9aac35b854dea98f1e5872539fc6aca287e466d1cb12" }, strip = 1 }]
 
 # ---------------------------------------------------------------- Cache: Valkey (Linux), Redis for Windows (Windows). macOS: brew install valkey
 [[packages]]
