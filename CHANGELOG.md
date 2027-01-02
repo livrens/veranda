@@ -10,7 +10,7 @@ installers for Linux, Windows and macOS and attaches them to the GitHub release.
 
 ## [Unreleased]
 
-## [1.0.20] - 2027-01-01
+## [1.0.20] - 2027-01-02
 
 ### Added
 - SSH: Veranda also offers the NIST key exchanges `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and
@@ -81,7 +81,9 @@ installers for Linux, Windows and macOS and attaches them to the GitHub release.
 - `p521` updated to 0.14.1 and `ecdsa` to 0.17.1 (RUSTSEC-2026-0662: signing prehashes of 66 bytes or
   more could leak a P-521 key). SSH logins in Veranda 1.0.19 are not affected, because they sign a
   64-byte SHA-512 hash; P-521 keys do not need to be replaced because of Veranda.
-- `serde_json` updated to 1.0.157 and `zbus` to 5.19.2.
+- `zbus` updated to 5.19.3 (RUSTSEC-2026-0752: a deadlock could stop a D-Bus service from answering
+  calls).
+- `serde_json` updated to 1.0.157.
 
 ## [1.0.19] - 2026-11-27
 
