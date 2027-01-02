@@ -1,6 +1,8 @@
 //! End-to-end checks against an in-process russh server: host-key trust, password and key
 //! authentication, exec, an interactive shell, local and dynamic (SOCKS5) port forwarding.
 
+use russh::keys::ssh_key::{LineEnding, private::EcdsaKeypair};
+use russh::keys::{EcdsaCurve, PrivateKey};
 use russh::server::{self, Auth, Msg, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, Pty};
 use std::sync::Arc;
@@ -365,6 +367,44 @@ async fn password_login_exec_shell_and_tunnels() {
     drop(s);
     socks.stop().await;
     conn.disconnect().await;
+}
+
+fn random_ecdsa(curve: EcdsaCurve) -> PrivateKey {
+    EcdsaKeypair::random(&mut rand::rng(), curve)
+        .unwrap()
+        .into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_ecdsa_keys_log_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let keys_dir = dir.path().join("keys");
+    let port = start_server().await;
+    for (curve, name) in [
+        (EcdsaCurve::NistP256, "ecdsa-sha2-nistp256"),
+        (EcdsaCurve::NistP384, "ecdsa-sha2-nistp384"),
+        (EcdsaCurve::NistP521, "ecdsa-sha2-nistp521"),
+    ] {
+        let openssh = random_ecdsa(curve).to_openssh(LineEnding::LF).unwrap();
+        let meta = keys::import(&keys_dir, name, &openssh, None).unwrap();
+        assert_eq!(meta.algorithm, name);
+        let key = Arc::new(keys::load(&keys_dir, &meta.id, None).unwrap());
+        let prompter = Arc::new(Accepting {
+            host_keys: AtomicUsize::new(0),
+            secrets: AtomicUsize::new(0),
+            answer: None,
+        });
+        let method = AuthMethod::Key {
+            key,
+            label: name.into(),
+        };
+        let conn = within(client::connect(request(port, &kh, vec![method]), prompter))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(conn.auth_used, format!("key:{name}"));
+        conn.disconnect().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
